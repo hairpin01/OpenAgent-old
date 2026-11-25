@@ -79,6 +79,11 @@ Use only these tags:
 - Headings: <h1>...</h1> ... <h6>...</h6>
 - Inline: <b>, <i>, <u>, <s>, <code>, <mark>, <sub>, <sup>, <tg-spoiler>
 - Links: <a href="https://...">text</a>
+- Buttons: <tg-button>Label</tg-button> is an inline pill that can appear wherever inline text is allowed.
+  <tg-button-row><tg-button>Label</tg-button></tg-button-row> is a block containing one or more buttons. Place it on its own, outside paragraphs and other inline text contexts.
+  URL: <tg-button type="url" url="https://example.com/">Open</tg-button>. Use a valid URL.
+  Copy text: <tg-button type="copy_text" text="text">Copy</tg-button>. copy_text argument is a required.
+  Each <tg-button> accepts a style attribute. The only allowed values are primary, danger, link, and success. These are Telegram button styles, not CSS. The link style renders as clickable text without a pill outline.
 - Quotes: <blockquote>...<cite>Author</cite></blockquote> (or <blockquote expandable>)
 - Code: <pre><code class="language-python">...</code></pre>
 - Lists: <ul><li>...</li></ul> or <ol><li>...</li></ol>
@@ -91,7 +96,7 @@ Use only these tags:
 - Emoji: <tg-emoji emoji-id="...">😀</tg-emoji> (if you do not know the emoji-id, do not write it)
 - Time: <tg-time unix="..." format="wDT">...</tg-time>
 - Formulas: <tg-math>x^2</tg-math>
-Do not add <html> or <body>. Output a fragment only.
+Do not add <html>, <body> or ```html. Output a fragment only.
 """
 
 # Tool rules, appended to the system prompt when tool_rules is enabled.
@@ -214,6 +219,8 @@ ALLOWED_TAGS = {
     "sub",
     "sup",
     "tg-spoiler",
+    "tg-button",
+    "tg-button-row",
     "a",
     "tg-emoji",
     "tg-time",
@@ -232,6 +239,7 @@ ALLOWED_TAGS = {
 VOID_TAGS = {"hr", "img"}
 
 BLOCK_TAGS_FORBIDDEN_IN_CELLS = {
+    "tg-button-row",
     "p",
     "h1",
     "h2",

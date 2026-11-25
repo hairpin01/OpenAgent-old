@@ -282,7 +282,7 @@ def _models_header(agent: "OpenAgent", ctx: RenderContext) -> str:
     )
     return (
         f"<p>{CUSTOM_EMOJI['bals']} "
-        f"<b>{html.escape(agent.strings('models_title'))}</b>{pager}</p>"
+        f"<b>{html.escape(agent.strings('models_title'))}</b>{pager}</p><hr/>"
     )
 
 
@@ -294,11 +294,11 @@ def _models_list(agent: "OpenAgent", ctx: RenderContext) -> str:
 
     current = str(agent.config["model"])
     state = ctx.state or {}
-    rows = []
+    rows = ["<ul>"]
     for model in models:
         selected = model == current
         style = "success" if selected else "link"
-        marker = "  " + CUSTOM_EMOJI["ok"] if selected else "  "
+        marker = CUSTOM_EMOJI["ok"] + " " if selected else " "
         button = agent.Button.rich.inline(
             model,
             agent.on_change_model,
@@ -306,7 +306,9 @@ def _models_list(agent: "OpenAgent", ctx: RenderContext) -> str:
             style=style,
             html_tag=True,
         )
-        rows.append(f"{marker} {button}")
+        rows.append(f"<li>{marker}{button}</li>")
+
+    rows.append("</ul>")
 
     current = str(agent.config["model"])
     provider = agent._provider_label()

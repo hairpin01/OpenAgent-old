@@ -45,6 +45,24 @@ _EVIDENCE_ROUNDS = 2
 _MAX_EVIDENCE_CALLS = 4
 
 
+def reasoning_fragments(message: dict[str, Any]) -> list[str]:
+    """Extract readable reasoning, including provider summaries."""
+    fragments = [
+        value
+        for field in REASONING_FIELDS[:2]
+        if isinstance(value := message.get(field), str) and value
+    ]
+    blocks = message.get("reasoning_details")
+    if isinstance(blocks, list):
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            value = block.get("text") or block.get("content") or block.get("summary")
+            if isinstance(value, str) and value:
+                fragments.append(value)
+    return fragments
+
+
 class AgentError(Exception):
     """Provider or configuration error with a ready user-facing text.
 
@@ -102,6 +120,8 @@ class RunInput:
     tool_timeout: float = DEFAULT_TOOL_TIMEOUT
     # Live answer text (everything received so far); None disables streaming
     on_stream: Callable[[str], Awaitable[None]] | None = None
+    # Reasoning fragments are emitted separately from visible answer text.
+    on_reasoning: Callable[[str], Awaitable[None]] | None = None
     reasoning_mode: str = "direct"
     agent_timeout: float | None = None
 
@@ -367,10 +387,25 @@ async def _run(inp: RunInput) -> str:
             else None
         )
         await inp.on_event("provider_start", {"gathering": evidence_until is not None})
+        reasoning_emitted = False
+
+        async def emit_reasoning(fragment: str) -> None:
+            nonlocal reasoning_emitted
+            if fragment and inp.on_reasoning:
+                reasoning_emitted = True
+                await inp.on_reasoning(fragment)
+
         try:
             message, usage = await inp.provider.chat(
-                messages, request_schemas, on_delta=gate.feed if gate else None
+                messages,
+                request_schemas,
+                on_delta=gate.feed if gate else None,
+                on_reasoning=emit_reasoning if inp.on_reasoning else None,
             )
+            if inp.on_reasoning and not reasoning_emitted:
+                # Also covers endpoints returning JSON despite stream=true.
+                for fragment in reasoning_fragments(message):
+                    await emit_reasoning(fragment)
         except AgentError:
             if provisional_review is None or state.get("supplements"):
                 raise

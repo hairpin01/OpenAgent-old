@@ -17,7 +17,7 @@ from Settings import (
     MAX_PROVIDER_ERROR_CHARS,
     MODELS_PATH,
 )
-from ..harness import AgentError, REASONING_FIELDS
+from ..harness import AgentError, REASONING_FIELDS, reasoning_fragments
 
 _RETRY_DELAYS = (1, 2)
 _RETRYABLE_HTTP_STATUSES = frozenset({408, 500, 502, 503, 504})
@@ -207,6 +207,7 @@ class OpenAIProvider:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         on_delta: Callable[[str], Awaitable[None]] | None = None,
+        on_reasoning: Callable[[str], Awaitable[None]] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """One chat completion; returns (assistant message, usage).
 
@@ -233,8 +234,13 @@ class OpenAIProvider:
                 emitted_text = True
                 await on_delta(text)
 
+            async def emit_reasoning(text: str) -> None:
+                if on_reasoning is not None:
+                    await on_reasoning(text)
+
             return await _retry_provider_call(
-                lambda: self._chat_stream(payload, emit), lambda: not emitted_text
+                lambda: self._chat_stream(payload, emit, emit_reasoning),
+                lambda: not emitted_text,
             )
 
         data = await _retry_provider_call(
@@ -267,7 +273,10 @@ class OpenAIProvider:
         )
 
     async def _chat_stream(
-        self, payload: dict[str, Any], on_delta: Callable[[str], Awaitable[None]]
+        self,
+        payload: dict[str, Any],
+        on_delta: Callable[[str], Awaitable[None]],
+        on_reasoning: Callable[[str], Awaitable[None]],
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """POST a streamed completion (SSE) and fold the chunks into a message."""
         url, headers = self._prepare(CHAT_PATH)
@@ -345,6 +354,8 @@ class OpenAIProvider:
                     if not isinstance(delta, dict):
                         continue
 
+                    for part in reasoning_fragments(delta):
+                        await on_reasoning(part)
                     for field, fragments in reasoning.items():
                         part = delta.get(field)
                         if isinstance(part, str):
@@ -354,6 +365,7 @@ class OpenAIProvider:
                         details.extend(
                             block for block in blocks if isinstance(block, dict)
                         )
+
                     text = delta.get("content")
                     if isinstance(text, str) and text:
                         parts.append(text)

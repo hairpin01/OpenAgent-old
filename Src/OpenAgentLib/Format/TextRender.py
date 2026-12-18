@@ -9,6 +9,7 @@ require touching the message-building methods on the agent.
 from __future__ import annotations
 
 import html
+import textwrap
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, TYPE_CHECKING
@@ -254,6 +255,24 @@ def _review_status(agent: "OpenAgent", ctx: RenderContext) -> str | None:
     return f"<blockquote><i>{html.escape(agent.strings(f'review_{status}'))}</i></blockquote>"
 
 
+@text_module("reasoning")
+def _reasoning(agent: "OpenAgent", ctx: RenderContext) -> str | None:
+    """Show up to 300 characters of provider reasoning, wrapped by words."""
+    text = str((ctx.state or {}).get("reasoning_text") or "")[-300:]
+    if not text:
+        return None
+    text = textwrap.fill(
+        " ".join(text.split()),
+        width=56,
+        break_long_words=False,
+        break_on_hyphens=False,
+    )
+    return (
+        f"<details open><summary>{html.escape(agent.strings('thoughts_title'))}</summary>"
+        f"<pre>{html.escape(text)}</pre></details>"
+    )
+
+
 @text_module("thinking")
 def _thinking(agent: "OpenAgent", ctx: RenderContext) -> str | None:
     state = ctx.state or {}
@@ -264,46 +283,11 @@ def _thinking(agent: "OpenAgent", ctx: RenderContext) -> str | None:
         label = agent.strings(f"thinking_{phase}", tool=state["phase_tool"])
     else:
         label = agent.strings(f"thinking_{phase}")
-    parts = [f"<blockquote>{_stick_animation(agent, ctx)} <i>{
-        html.escape(label)}</i></blockquote>"]
-    for line in state.get("thinking_lines", ()):
-        parts.append(f"<i>{html.escape(str(line))}</i>")
-    return "<blockquote>" + "\n".join(parts) + f"<cite>{agent.strings('thinking')}<cite></blockquote>"
-
-
-@text_module("quick_settings")
-def _quick_settings(agent: "OpenAgent", ctx: RenderContext) -> str | None:
-    state = ctx.state or {}
-    if not state.get("request_id"):
-        return None
-    tags = state.setdefault("quick_setting_tags", {})
-    buttons = []
-    now = time.monotonic()
-    for key in QUICK_SETTING_KEYS:
-        value = agent.config[key]
-        if key == "reasoning_mode":
-            display = value
-            style = {"direct": "success", "auto": "primary",
-                     "deep": "danger"}.get(value, "primary")
-        else:
-            display = "√" if value else "χ"
-            style = "success" if value else "primary"
-        label = f"{agent.strings(f'quick_{key}')} {display}"
-        cached = tags.get(key)
-        if cached is None or cached[0] != (label, style) or now >= cached[1]:
-            tag = agent.Button.rich.inline(
-                label, agent.on_quick_setting,
-                data={"request_id": state["request_id"],
-                      "key": key, "value": value},
-                style=style, ttl=PROFILE_TTL, html_tag=True,
-            )
-            tags[key] = ((label, style), now + PROFILE_TTL, tag)
-        buttons.append(tags[key][2])
-    return (
-        f"<blockquote><p>{''.join(buttons)}</p>"
-        "<cite>QuickSettings</cite></blockquote>"
-    )
-
+    parts = [
+        f"<blockquote>{_stick_animation(agent, ctx)}"
+        f"<i>{html.escape(label)}</i></blockquote>"
+    ]
+    return "\n".join(parts)
 
 @text_module("cancel_button")
 def _cancel_button(agent: "OpenAgent", ctx: RenderContext) -> str | None:
@@ -539,7 +523,11 @@ def _tool_bar(agent: "OpenAgent", ctx: RenderContext) -> str | None:
         pills.append(item["button"])
     if not pills:
         return None
-    return f"<blockquote><p>{' &gt; '.join(pills)}</p></blockquote>"
+    lines = (ctx.state or {}).get("thinking_lines") or []
+    note = f"<b>{html.escape(str(lines[-1]))}</b>\n" if lines else ""
+    if len(lines) > 1:
+        note += f"<footer><i>{html.escape(str(lines[-2]))}</i></footer>\n"
+    return f"<blockquote>{note}<p>{' < '.join(pills)}</p></blockquote>"
 
 
 def _detail_clip(text: object) -> str:
@@ -836,8 +824,8 @@ text_format(
     "token_stats",
     "todo",
     "tool_bar",
-    "quick_settings",
     "tool_details",
+    "reasoning",
     "stream",
     "thinking",
     "cancel_button",
@@ -849,15 +837,15 @@ text_format(
     "body",
     "error_detail",
     "review_status",
+    "reasoning",
     "todo",
     "token_stats",
     "tool_bar",
-    "quick_settings",
     "tool_details",
     "history_nav",
 )
 text_format("history", "history_header", "prompt", "body", "history_nav")
-text_format("cancelled", "status_header", "cancelled_body", "quick_settings")
+text_format("cancelled", "status_header", "cancelled_body")
 text_format("error_standalone", "standalone_header", "body", "error_detail")
 text_format("usage", "usage_header", "usage_body", "copy_button")
 text_format("models", "models_header", "models_list", "models_nav")

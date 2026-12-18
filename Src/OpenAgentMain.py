@@ -412,6 +412,14 @@ class OpenAgent(loader.ModuleBase):
             if text:
                 state["phase"] = "streaming"
 
+        async def on_reasoning(fragment: str) -> None:
+            # Keep the tail because reasoning can be much larger than a
+            # Telegram message, while the latest part is the useful live view.
+            reasoning = str(state.get("reasoning_text") or "") + fragment
+            state["reasoning_text"] = reasoning[-300:]
+            if reasoning:
+                state["phase"] = "reasoning"
+
         tools = self._tools if self.config["use_tools"] else []
         state["allow_attachments"] = bool(tools) and state["user_id"] == self.kernel.ADMIN_ID
         tool_context = ToolContext(
@@ -466,6 +474,7 @@ class OpenAgent(loader.ModuleBase):
                 on_usage=on_usage,
                 tool_timeout=DEFAULT_TOOL_TIMEOUT,
                 on_stream=on_stream if state["stream_enabled"] else None,
+                on_reasoning=on_reasoning,
             )
         )
 
@@ -631,10 +640,12 @@ class OpenAgent(loader.ModuleBase):
         self, task: asyncio.Task[str], message: Any, state: dict[str, Any]
     ) -> str:
         """Wait for the provider while refreshing the header and the live answer."""
-        last_len = -1
+        last_content: tuple[str, str] | None = None
         last_edit = 0.0
         while True:
-            streaming = bool(state.get("stream_text"))
+            streaming = bool(
+                state.get("stream_text") or state.get("reasoning_text")
+            )
             interval = STREAM_UPDATE_INTERVAL if streaming else PROGRESS_UPDATE_INTERVAL
             timeout = interval if state["ui_alive"] else None
             done, _ = await asyncio.wait({task}, timeout=timeout)
@@ -644,11 +655,14 @@ class OpenAgent(loader.ModuleBase):
             if streaming:
                 # Nothing new in the answer: the header timer alone can wait
                 # for the normal (slower) refresh
-                length = len(state["stream_text"])
+                content = (
+                    state.get("stream_text") or "",
+                    state.get("reasoning_text") or "",
+                )
                 now = time.perf_counter()
-                if length == last_len and now - last_edit < PROGRESS_UPDATE_INTERVAL:
+                if content == last_content and now - last_edit < PROGRESS_UPDATE_INTERVAL:
                     continue
-                last_len, last_edit = length, now
+                last_content, last_edit = content, now
 
             try:
                 progress_text = self._build_progress_text(state)
@@ -1245,6 +1259,7 @@ class OpenAgent(loader.ModuleBase):
             "prompt": raw,
             "tool": "",
             "tool_calls": 0,
+            "reasoning_text": "",
             "context_window": int(self.config.get("context_window") or 0),
             "user_id": retry["user_id"] if retry else event.message.sender_id,
         }

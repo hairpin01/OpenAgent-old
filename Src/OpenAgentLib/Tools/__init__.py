@@ -7,6 +7,7 @@ from .core import (
     call_tool,
     load_tools,
     run_final_response_hooks,
+    run_system_prompt_hooks,
     tool_schemas,
 )
 
@@ -17,5 +18,6 @@ __all__ = [
     "call_tool",
     "load_tools",
     "run_final_response_hooks",
+    "run_system_prompt_hooks",
     "tool_schemas",
 ]

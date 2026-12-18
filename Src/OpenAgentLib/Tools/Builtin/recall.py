@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -76,6 +77,10 @@ async def handle(_ctx: ToolContext, args: dict) -> str:
     if not entries:
         return f"No memory entries match (query={query!r}, tags={tags})."
 
+    return _format_results(entries, limit)
+
+
+def _format_results(entries: list[dict], limit: int) -> str:
     shown = entries[:limit]
     lines = [f"Found {len(entries)} entries, showing {len(shown)}:"]
     for entry in shown:
@@ -86,7 +91,35 @@ async def handle(_ctx: ToolContext, args: dict) -> str:
     return "\n".join(lines)
 
 
-PLUGIN = AgentPlugin(
+class RecallPlugin(AgentPlugin):
+    async def on_system_prompt(self, ctx: ToolContext):
+        """Add prompt-relevant long-term memory to this request's system prompt."""
+        keywords = set(
+            re.findall(r"[^\W\d_]{4,}", str(ctx.state.get("prompt") or "").casefold())
+        )
+        if not keywords:
+            return None
+
+        matches = []
+        for entry in load_entries():
+            text = str(entry.get("text", ""))
+            tags = " ".join(str(tag) for tag in entry.get("tags") or [])
+            words = set(re.findall(r"[^\W_]+", f"{text} {tags}".casefold()))
+            shared = keywords & words
+            tag_words = set(re.findall(r"[^\W_]+", tags.casefold()))
+            if len(shared) >= 2 or shared & tag_words:
+                matches.append((len(shared) + len(shared & tag_words), entry))
+        if not matches:
+            return None
+
+        matches.sort(
+            key=lambda match: (match[0], str(match[1].get("ts", ""))), reverse=True
+        )
+        text = _format_results([entry for _, entry in matches], 3)
+        return {"recall": text if len(text) <= 3000 else text[:2997] + "..."}
+
+
+PLUGIN = RecallPlugin(
     name="recall",
     description=(
         "Search the agent's long-term memory (JSONL notes stored at "

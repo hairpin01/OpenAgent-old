@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import re
 from html.parser import HTMLParser
+from pathlib import Path
 
 from Settings import (
     ALLOWED_TAGS,
@@ -13,15 +14,31 @@ from Settings import (
 
 class _RichParser(HTMLParser):
 
-    def __init__(self):
+    def __init__(self, attachments: dict[str, str] | None = None, *, partial: bool = False) -> None:
         # convert_charrefs: "&lt;" arrives as "<" in handle_data and is
         # re-escaped there (convert_charrefs=False silently dropped entities)
         super().__init__(convert_charrefs=True)
         self.stack: list[str] = []
         self.out: list[str] = []
         self.in_cell: int = 0
+        self.attachments = attachments
+        self.partial = partial
+
+    def _attachment(self, attrs: list[tuple[str, str | None]]) -> None:
+        src = (dict(attrs).get("src") or "").strip()
+        # A second bare <attached-file> is also used as a closing tag.
+        if not src or self.partial:
+            return
+        if self.attachments is None or self.in_cell:
+            self.out.append(f"📎 {html.escape(Path(src).name)}")
+            return
+        media_id = self.attachments.setdefault(src, f"file{len(self.attachments) + 1}")
+        self.out.append(document_tag(media_id))
 
     def handle_starttag(self, tag, attrs):
+        if tag == "attached-file" and not {"pre", "code"}.intersection(self.stack):
+            self._attachment(attrs)
+            return
         if tag not in ALLOWED_TAGS:
             self.out.append(html.escape(self.get_starttag_text() or ""))
             return
@@ -42,12 +59,17 @@ class _RichParser(HTMLParser):
             self.in_cell += 1
 
     def handle_startendtag(self, tag, attrs):
+        if tag == "attached-file":
+            self.handle_starttag(tag, attrs)
+            return
         if tag in ALLOWED_TAGS:
             self.out.append(self.get_starttag_text() or f"<{tag}/>")
         else:
             self.out.append(html.escape(self.get_starttag_text() or ""))
 
     def handle_endtag(self, tag):
+        if tag == "attached-file" and not {"pre", "code"}.intersection(self.stack):
+            return
         if tag in ALLOWED_TAGS and tag in self.stack:
             while self.stack:
                 top = self.stack.pop()
@@ -115,7 +137,14 @@ def _prune_empty(markup: str) -> str:
             return markup
 
 
-def render_body(text: str, limit: int, *, partial: bool = False) -> str:
+def document_tag(media_id: str) -> str:
+    return f"<tg-document src='tg://document?id={media_id}'></tg-document>"
+
+
+def render_body(
+    text: str, limit: int, *, partial: bool = False,
+    attachments: dict[str, str] | None = None,
+) -> str:
     """Render model HTML as a balanced rich body.
 
     ``partial=True`` is for a text that is still being generated: a tag or
@@ -139,7 +168,7 @@ def render_body(text: str, limit: int, *, partial: bool = False) -> str:
         text = f"<p>{html.escape(text)}</p>"
 
     try:
-        parser = _RichParser()
+        parser = _RichParser(attachments, partial=partial)
         parser.feed(text)
         balanced = parser.close_all()
     except Exception:

@@ -11,7 +11,7 @@ async def handle(ctx: ToolContext, args: dict) -> str:
         raise ValueError("no Telegram client in this context")
 
     # Default to the current chat; explicit chat_id overrides it
-    chat = args.get("chat_id") or ctx.chat_id
+    chat = args.get("chat_id") or ctx.event.chat_id
     if chat is None:
         raise ValueError("no chat: pass chat_id or use a chat event")
 

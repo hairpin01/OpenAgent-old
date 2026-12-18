@@ -6,11 +6,32 @@ import importlib
 import json
 import logging
 import pkgutil
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from Settings import DEFAULT_TOOL_TIMEOUT, MAX_TOOL_OUTPUT_CHARS
+
+from ..Containers import Container, DisabledContainer
+
+if TYPE_CHECKING:
+    from ..context import ContextStore, Conversation
+
+# Plugins are shared, but each concurrent request has its own execution target.
+_current_container: ContextVar[Container] = ContextVar(
+    "openagent_container", default=DisabledContainer()
+)
+_Result = TypeVar("_Result")
+
+
+async def _invoke(ctx: ToolContext, operation: Awaitable[_Result]) -> _Result:
+    token = _current_container.set(ctx.container)
+    try:
+        return await operation
+    finally:
+        _current_container.reset(token)
+
 
 ToolHandler = Callable[["ToolContext", dict[str, Any]], Awaitable[str]]
 
@@ -23,12 +44,17 @@ class AgentPlugin:
     - Pre-execution interception / short-circuit (on_before_call)
     - Post-execution interception and Self-Managed Context (on_after_call)
     - Final response transformation (on_final_response)
+    - System prompt modules (on_system_prompt)
     """
 
     name: str = ""
     description: str = ""
     parameters: dict[str, Any] = {"type": "object", "properties": {}}
     timeout: float | None = None
+
+    @property
+    def container(self) -> Container:
+        return _current_container.get()
 
     def __init__(
         self,
@@ -112,6 +138,18 @@ class AgentPlugin:
         """Hook called on the final assistant response before showing to user."""
         return content
 
+    async def on_system_prompt(
+        self, ctx: ToolContext
+    ) -> Mapping[str, Mapping[str, Any] | str] | None:
+        """Return optional ``[module]`` blocks for the current system prompt.
+
+        A plugin may either return ``{"module": {"key": "value"}}`` or use
+        ``ctx.add_system_prompt_module(...)`` and return ``None``. At this
+        point ``ctx.state`` contains the current request state, including the
+        model and user prompt.
+        """
+        return None
+
 
 # Backward compatibility alias
 Tool = AgentPlugin
@@ -127,6 +165,15 @@ class ToolContext:
     tools: list[AgentPlugin] | None = None
     plugins: list[AgentPlugin] | None = None
     state: dict[str, Any] = field(default_factory=dict)  # active request state
+    system_prompt_modules: list[tuple[str, Mapping[str, Any] | str]] = field(
+        default_factory=list
+    )
+    inline_bot_id: int | None = None
+    provider: Any = None
+    context_store: ContextStore | None = None
+    conversation: Conversation | None = None
+    current_prompt: dict[str, Any] | None = None
+    container: Container = field(default_factory=DisabledContainer)
 
     def add_module(
         self,
@@ -145,6 +192,36 @@ class ToolContext:
         if any(item[1] == module for item in entries):
             return
         entries.append((after, module, fn))
+
+    def add_system_prompt_module(
+        self,
+        name: str,
+        values: Mapping[str, Any] | str,
+        *,
+        replace: bool = False,
+    ) -> None:
+        """Add one ``[name]`` block to this request's system prompt.
+
+        ``values`` may be a mapping rendered as ``key: value`` lines or a
+        preformatted string. Duplicate names are ignored unless ``replace``
+        is true.
+        """
+        name = str(name).strip()
+        if not name or "\n" in name or "\r" in name:
+            raise ValueError("system prompt module name must be a single line")
+        if not isinstance(values, (str, Mapping)):
+            raise TypeError("system prompt module values must be a mapping or string")
+        if isinstance(values, Mapping):
+            values = dict(values)
+
+        for index, (existing_name, _existing_values) in enumerate(
+            self.system_prompt_modules
+        ):
+            if existing_name == name:
+                if replace:
+                    self.system_prompt_modules[index] = (name, values)
+                return
+        self.system_prompt_modules.append((name, values))
 
 
 def load_tools(logger: logging.Logger | None = None) -> list[AgentPlugin]:
@@ -185,6 +262,25 @@ def load_tools(logger: logging.Logger | None = None) -> list[AgentPlugin]:
             plugins.append(plugin)
 
     return plugins
+
+
+async def run_system_prompt_hooks(
+    plugins: list[AgentPlugin], context: ToolContext
+) -> None:
+    """Collect system-prompt modules from all active plugins."""
+    for plugin in plugins:
+        try:
+            modules = await _invoke(context, plugin.on_system_prompt(context))
+            if modules is None:
+                continue
+            if not isinstance(modules, Mapping):
+                raise TypeError("on_system_prompt must return a mapping or None")
+            for name, values in modules.items():
+                context.add_system_prompt_module(str(name), values)
+        except Exception as exc:
+            context.logger.warning(
+                "on_system_prompt hook failed in %s: %s", plugin.name, exc
+            )
 
 
 def tool_schemas(tools: list[AgentPlugin]) -> list[dict[str, Any]]:
@@ -238,14 +334,17 @@ async def call_tool(
     # 1. on_before_call hook across all active plugins
     for plugin in tools:
         try:
-            hook_res = await plugin.on_before_call(name, arguments, context)
+            hook_res = await _invoke(
+                context, plugin.on_before_call(name, arguments, context)
+            )
             if isinstance(hook_res, str):
                 # Short-circuit execution - run on_after_call as well
                 res_str = _clip(hook_res)
                 for p in tools:
                     try:
-                        res_str = await p.on_after_call(
-                            name, arguments, res_str, context, cur_messages
+                        res_str = await _invoke(
+                            context,
+                            p.on_after_call(name, arguments, res_str, context, cur_messages),
                         )
                     except Exception as exc:
                         context.logger.warning(
@@ -269,7 +368,7 @@ async def call_tool(
     limit = tool.timeout if tool.timeout is not None else timeout
     try:
         raw_result = await asyncio.wait_for(
-            tool.execute(context, arguments), timeout=limit
+            _invoke(context, tool.execute(context, arguments)), timeout=limit
         )
     except asyncio.TimeoutError:
         raw_result = json.dumps(
@@ -286,8 +385,9 @@ async def call_tool(
     cur_messages = messages if messages is not None else []
     for plugin in tools:
         try:
-            result_str = await plugin.on_after_call(
-                name, arguments, result_str, context, cur_messages
+            result_str = await _invoke(
+                context,
+                plugin.on_after_call(name, arguments, result_str, context, cur_messages),
             )
         except Exception as exc:
             context.logger.warning(
@@ -306,7 +406,9 @@ async def run_final_response_hooks(
     """Pass assistant's final response through on_final_response hooks."""
     for plugin in plugins:
         try:
-            content = await plugin.on_final_response(content, context, messages)
+            content = await _invoke(
+                context, plugin.on_final_response(content, context, messages)
+            )
         except Exception as exc:
             context.logger.warning(
                 "on_final_response hook failed in %s: %s", plugin.name, exc

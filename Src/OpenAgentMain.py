@@ -2,9 +2,11 @@ from __future__ import annotations
 
 # Standard library
 import asyncio
+import copy
 import html
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -20,18 +22,26 @@ from utils.tg_emoji import tg_emoji_to_link
 
 # Build config
 from .Settings import (
-    DEFAULT_BASE_URL,
-    DEFAULT_MODEL,
+    DEFAULT_AGENT_TIMEOUT,
+    DEFAULT_REASONING_MODE,
+    REASONING_MODES,
     DEFAULT_STREAM,
     DEFAULT_SYSTEM_PROMPT,
-    DEFAULT_TEMPERATURE,
-    DEFAULT_TIMEOUT,
     DEFAULT_TOOL_RULES_ENABLED,
     DEFAULT_TOOL_TIMEOUT,
+    DEFAULT_USE_TOOLS,
+    DEFAULT_CONTAINER_ENABLED,
+    DEFAULT_CONTAINER_API,
+    DEFAULT_CONTAINER_NAME,
+    DEFAULT_CONTAINER_USER,
+    QUICK_SETTING_KEYS,
     MAX_DETAIL_CHARS,
     MAX_MODELS_LISTED,
     MAX_REPLY_CHARS,
     MODELS_ARG,
+    PROFILE_ARG,
+    REASONING_PROFILES,
+    REASONING_EFFORTS,
     MODELS_PAGE_SIZE,
     PROGRESS_UPDATE_INTERVAL,
     STREAM_UPDATE_INTERVAL,
@@ -44,17 +54,34 @@ from .Settings import (
     CHAT_ID,
 )
 
+# Profile storage: per-provider settings (api_key, base_url, model, ...)
+from .OpenAgentLib.profiles import (
+    DEFAULT_PROFILE_NAME,
+    PROFILE_FIELDS,
+    ProfileStore,
+    normalize_profile_field,
+)
+
 # Tools / Plugins
-from .OpenAgentLib.Tools import AgentPlugin, Tool, ToolContext, load_tools
+from .OpenAgentLib.Containers import CONTAINER_APIS, create_container
+from .OpenAgentLib.Tools import (
+    AgentPlugin,
+    Tool,
+    ToolContext,
+    load_tools,
+    run_system_prompt_hooks,
+)
 
 # Harness: the agent loop and the provider (UI-agnostic)
-from .OpenAgentLib.harness import AgentError, RunInput, run as harness_run
+from .OpenAgentLib.harness import AgentError, RunCheckpoint, RunInput, run as harness_run
 from .OpenAgentLib.providers import OpenAIProvider
 
 # Chat context: DB history store + provider message building
-from .OpenAgentLib.context import ContextStore, build_messages
+from .OpenAgentLib.context import ContextStore, Conversation, build_messages
+from .OpenAgentLib.reply_context import resolve_reply_message, sender_label
 
 # Text rendering
+from .OpenAgentLib.Format.RichBoby import document_tag, render_body
 from .OpenAgentLib.Format.TextRender import RenderContext, render as render_text
 
 
@@ -69,37 +96,19 @@ class OpenAgent(loader.ModuleBase):
 
     strings = load_strings()
 
-    # User config
+    # User config (global settings; per-provider values live in DB profiles)
     config = cfg.ModuleConfig(
         cfg.ConfigValue(
-            "api_key",
-            "",
-            description=lambda self: self.strings("cfg_api_key"),
-            validator=cfg.Secret(),
+            "reasoning_mode",
+            DEFAULT_REASONING_MODE,
+            description=lambda self: self.strings("cfg_reasoning_mode"),
+            validator=cfg.Choice(list(REASONING_MODES)),
         ),
         cfg.ConfigValue(
-            "model",
-            DEFAULT_MODEL,
-            description=lambda self: self.strings("cfg_model"),
-            validator=cfg.String(),
-        ),
-        cfg.ConfigValue(
-            "base_url",
-            DEFAULT_BASE_URL,
-            description=lambda self: self.strings("cfg_base_url"),
-            validator=cfg.Link(),
-        ),
-        cfg.ConfigValue(
-            "temperature",
-            DEFAULT_TEMPERATURE,
-            description=lambda self: self.strings("cfg_temperature"),
-            validator=cfg.Float(min=0.0, max=2.0),
-        ),
-        cfg.ConfigValue(
-            "timeout",
-            DEFAULT_TIMEOUT,
-            description=lambda self: self.strings("cfg_timeout"),
-            validator=cfg.Integer(min=1, max=600),
+            "agent_timeout",
+            DEFAULT_AGENT_TIMEOUT,
+            description=lambda self: self.strings("cfg_agent_timeout"),
+            validator=cfg.Integer(min=15, max=3600),
         ),
         cfg.ConfigValue(
             "system_prompt",
@@ -126,6 +135,39 @@ class OpenAgent(loader.ModuleBase):
             validator=cfg.Integer(min=0, max=100_000_000),
         ),
         cfg.ConfigValue(
+            "use_tools",
+            DEFAULT_USE_TOOLS,
+            description=lambda self: self.strings("cfg_use_tools"),
+            validator=cfg.Boolean(),
+        ),
+        cfg.ConfigValue(
+            "container_enabled",
+            DEFAULT_CONTAINER_ENABLED,
+            description=lambda self: self.strings("cfg_container_enabled"),
+            validator=cfg.Boolean(),
+        ),
+        cfg.ConfigValue(
+            "container_api",
+            DEFAULT_CONTAINER_API,
+            description=lambda self: self.strings("cfg_container_api"),
+            validator=cfg.Choice(list(CONTAINER_APIS)),
+            show_if=lambda module: module.config["container_enabled"],
+        ),
+        cfg.ConfigValue(
+            "container_name",
+            DEFAULT_CONTAINER_NAME,
+            description=lambda self: self.strings("cfg_container_name"),
+            validator=cfg.RegExp(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*)?"),
+            show_if=lambda module: module.config["container_enabled"],
+        ),
+        cfg.ConfigValue(
+            "container_user",
+            DEFAULT_CONTAINER_USER,
+            description=lambda self: self.strings("cfg_container_user"),
+            validator=cfg.RegExp(r"(?:[A-Za-z_][A-Za-z0-9_.-]*)?"),
+            show_if=lambda module: module.config["container_enabled"],
+        ),
+        cfg.ConfigValue(
             "tool_rules",
             DEFAULT_TOOL_RULES_ENABLED,
             description=lambda self: self.strings("cfg_tool_rules"),
@@ -141,35 +183,97 @@ class OpenAgent(loader.ModuleBase):
 
     _http: aiohttp.ClientSession | None = None
     _active_requests: dict[str, dict[str, Any]] = {}
+    _finished_requests: dict[str, dict[str, Any]] = {}
     _models_cache: tuple[str, ...] = ()
     _tools: list[Tool] = []
     _provider: OpenAIProvider | None = None
     _context_store: ContextStore | None = None
+    _profiles: ProfileStore | None = None
 
     async def on_load(self) -> None:
         await super().on_load()
 
+        self._inline_bot_id = (await self.subinline.bot.get_me()).id
         self._active_requests = {}
+        self._finished_requests = {}
         self._models_cache = ()
         self._tools = load_tools(self.log)
         self._context_store = ContextStore(self.db, self.name.lower(), self.log)
         self.log.debug("OpenAgent tools loaded: %s", len(self._tools))
 
-        me = await self.client.get_me()
-        if me.premium is False:
+        # Named provider profiles (api_key, base_url, model, ...) live in the DB
+        self._profiles = ProfileStore(self.db, self.name.lower(), self.log)
+        await self._profiles.refresh()
+        await self._migrate_profile_defaults()
+
+        self.me = await self.client.get_me()
+        if self.me.premium is False:
             for key, html_emoji in CUSTOM_EMOJI.items():
                 CUSTOM_EMOJI[key] = tg_emoji_to_link(html_emoji)
 
         # One shared session for all requests, closed in on_unload
-        self._http = aiohttp.ClientSession()
+        self._quick_settings_lock = asyncio.Lock()
+        trace = aiohttp.TraceConfig()
+
+        async def body_sent(session, trace_ctx, params):
+            # Chat payloads are serialized JSON bodies, written as a single chunk.
+            notify = trace_ctx.trace_request_ctx
+            if notify is not None:
+                notify()
+
+        trace.on_request_chunk_sent.append(body_sent)
+        self._http = aiohttp.ClientSession(trace_configs=[trace])
+
+    def emoji(self, name) -> str:
+        if self.me.premium:
+            return self.CUSTOM_EMOJI[name]
+        else:
+            return ''
+
+    async def _migrate_profile_defaults(self) -> None:
+        """Seed the ``default`` profile from the old per-provider ModuleConfig keys.
+
+        The old keys (api_key, model, base_url, ...) are no longer part of
+        ModuleConfig; after the first migration the stored module config is
+        rewritten without them.
+        """
+        if self._profiles.names():
+            return
+
+        seed: dict[str, Any] = {}
+        try:
+            raw = await self.kernel.get_module_config(self.name, None)
+        except Exception as exc:
+            self.log.debug("OpenAgent old module config read failed: %s", exc)
+            raw = None
+        if isinstance(raw, dict):
+            for field, default in PROFILE_FIELDS:
+                seed[field] = raw.get(field, default)
+        else:
+            seed = dict(PROFILE_FIELDS)
+
+        created, error = await self._profiles.create(DEFAULT_PROFILE_NAME, seed)
+        if not created:
+            self.log.error("OpenAgent default profile creation failed: %s", error)
+            return
+        self.log.debug("OpenAgent default profile seeded from ModuleConfig")
+
+        # Drop the old per-provider keys (including the api_key secret) from
+        # the stored module config.
+        try:
+            await self.kernel.save_module_config(self.name, self.config.to_dict())
+        except Exception as exc:
+            self.log.warning("OpenAgent module config cleanup failed: %s", exc)
 
     async def on_unload(self) -> None:
         for state in self._active_requests.values():
             state["task"].cancel()
         self._active_requests.clear()
+        self._finished_requests.clear()
         self._tools = []
         self._provider = None
         self._context_store = None
+        self._profiles = None
 
         if self._http is not None:
             await self._http.close()
@@ -178,36 +282,121 @@ class OpenAgent(loader.ModuleBase):
 
     @property
     def provider(self) -> OpenAIProvider:
-        """The active provider; built once the http session exists."""
+        """The provider of the active profile; built once the http session exists."""
         if self._provider is None:
             self._provider = OpenAIProvider(
-                self._http, self.config, self.strings, self.log
+                self._http, self.active_profile_data(), self.strings, self.log
             )
         return self._provider
+
+    def profile_value(self, field: str) -> Any:
+        """One value of the active profile (with a safe pre-load fallback)."""
+        default = dict(PROFILE_FIELDS).get(field)
+        if self._profiles is None:
+            return default
+        return self._profiles.active_profile()[1].get(field, default)
+
+    def active_profile_name(self) -> str:
+        if self._profiles is None:
+            return DEFAULT_PROFILE_NAME
+        return self._profiles.active_profile()[0]
+
+    def active_profile_data(self) -> dict[str, Any]:
+        if self._profiles is None:
+            return dict(PROFILE_FIELDS)
+        return self._profiles.active_profile()[1]
+
+    def profile_names(self) -> list[str]:
+        if self._profiles is None:
+            return [DEFAULT_PROFILE_NAME]
+        return self._profiles.names() or [DEFAULT_PROFILE_NAME]
+
+    @staticmethod
+    def profile_choices(field: str) -> tuple[str, ...] | None:
+        """Allowed values for a choice field, or None when free-form."""
+        if field == "reasoning_profile":
+            return REASONING_PROFILES
+        if field == "reasoning_effort":
+            return REASONING_EFFORTS
+        return None
+
+    def _request_state(self, request_id: Any) -> dict[str, Any] | None:
+        """State of a running or finished request (picker works after done)."""
+        if not request_id:
+            return None
+        return self._active_requests.get(request_id) or self._finished_requests.get(
+            request_id
+        )
+
+    async def _rerender_request(self, state: dict[str, Any]) -> None:
+        """Re-render the request message, keeping done/error as a result."""
+        message = state.get("message")
+        if message is None:
+            return
+        last = state.get("last_result")
+        if last is not None:
+            await self._edit_rich(
+                message,
+                self._build_result_text(
+                    state, last["kind"], last["text"], message=message
+                ),
+                files=state.get("rich_files"),
+            )
+        else:
+            await self._edit_rich(message, self._build_progress_text(state))
+
+    def _is_admin(self, event: Any) -> bool:
+        """Admin check that works for both callback and input events."""
+        user_id = getattr(event, "sender_id", None) or getattr(event, "user_id", None)
+        return user_id == self.kernel.ADMIN_ID
 
     async def _chat_with_tools(
         self,
         prompt: str,
-        history: list[dict[str, str]],
+        conversation: Conversation | None,
         state: dict[str, Any],
         message: Any,
         event: typ.Event,
         chat_id: int | str,
+        profile: dict[str, Any],
+        checkpoint: RunCheckpoint | None = None,
     ) -> str:
         """Thin UI adapter over the provider-agnostic harness loop.
 
         The harness drives the chat <-> tool steps; this method only
-        translates its events into rich-message updates.
+        translates its events into rich-message updates. ``profile`` is the
+        active profile snapshot taken before the request started, so switching
+        profiles later does not affect a run in progress.
         """
 
         async def on_event(name: str, payload: dict[str, Any]) -> None:
-            # Any harness event (tool_start / tool_done) re-renders the
-            # progress message with the current state (RUN timer, pills).
+            if name == "provider_start":
+                state["phase"] = "gathering" if payload["gathering"] else "sending"
+                # The timer picks up transport events without delaying the POST.
+                return
+            if name == "finalizing":
+                state["phase"] = "finalizing"
+                return
+            if name in ("tool_start", "tool_done"):
+                state["phase"] = name
+                state["phase_tool"] = payload["name"]
+            elif name == "review":
+                state["phase"] = state["review_status"]
             await self._edit_rich(message, self._build_progress_text(state))
+
+        def on_request_sent() -> None:
+            if state["phase"] == "sending":
+                state["phase"] = "waiting"
 
         async def on_usage(usage: dict[str, Any]) -> None:
             # Latest provider step's token counts for the token_stats widget
             state["tokens"] = usage
+            details = usage.get("completion_tokens_details")
+            reasoning = (
+                details.get("reasoning_tokens") if isinstance(details, dict) else None
+            )
+            if isinstance(reasoning, int) and reasoning >= 0:
+                state["reasoning_tokens"] = state.get("reasoning_tokens", 0) + reasoning
             # Tokens billed by this step; the header pill adds them to the
             # chat total saved by the earlier requests
             total = int(usage.get("total_tokens") or 0) or (
@@ -220,35 +409,63 @@ class OpenAgent(loader.ModuleBase):
             # Picked up by the refresh loop (_wait_for_reply); no edit here,
             # so a fast stream cannot flood Telegram with message edits
             state["stream_text"] = text
+            if text:
+                state["phase"] = "streaming"
 
+        tools = self._tools if self.config["use_tools"] else []
+        state["allow_attachments"] = bool(tools) and state["user_id"] == self.kernel.ADMIN_ID
         tool_context = ToolContext(
             logger=self.log,
+            container=create_container(
+                api=self.config["container_api"],
+                name=self.config["container_name"],
+                user=self.config["container_user"],
+                enabled=bool(tools) and self.config["container_enabled"],
+            ),
             http=self._http,
             event=event,
             chat_id=chat_id,
             client=self.client,
-            tools=self._tools,
+            inline_bot_id=self._inline_bot_id,
+            provider=OpenAIProvider(
+                self._http, profile, self.strings, self.log
+            ),
+            context_store=self._context_store if conversation is not None else None,
+            conversation=conversation,
+            current_prompt=checkpoint.prompt if checkpoint else None,
+            tools=tools,
             state=state,
         )
+        if checkpoint is None:
+            await run_system_prompt_hooks(tools, tool_context)
+            messages = build_messages(
+                self.config["system_prompt"],
+                self.config["tool_rules"],
+                tools,
+                conversation.history if conversation is not None else [],
+                prompt,
+                tool_context.system_prompt_modules,
+                summary=conversation.summary if conversation is not None else "",
+            )
+        else:
+            messages = checkpoint.messages
         return await harness_run(
             RunInput(
-                messages=build_messages(
-                    self.config["system_prompt"],
-                    self.config["tool_rules"],
-                    self._tools,
-                    history,
-                    prompt,
-                ),
-                tools=self._tools,
+                messages=messages,
+                tools=tools,
                 tool_context=tool_context,
                 state=state,
-                provider=self.provider,
+                provider=OpenAIProvider(
+                    self._http, profile, self.strings, self.log, on_request_sent
+                ),
+                reasoning_mode=state["reasoning_mode"],
+                agent_timeout=state["agent_timeout"],
                 logger=self.log,
                 strings=self.strings,
                 on_event=on_event,
                 on_usage=on_usage,
                 tool_timeout=DEFAULT_TOOL_TIMEOUT,
-                on_stream=on_stream if self.config["stream"] else None,
+                on_stream=on_stream if state["stream_enabled"] else None,
             )
         )
 
@@ -260,7 +477,7 @@ class OpenAgent(loader.ModuleBase):
         return text[:MAX_REPLY_CHARS].rstrip() + "…"
 
     def _provider_label(self) -> str:
-        raw = str(self.config["base_url"]).strip()
+        raw = str(self.profile_value("base_url") or "").strip()
         parsed = urlparse(raw)
         label = parsed.netloc or parsed.path or raw or "provider"
         if len(label) > 40:
@@ -291,6 +508,12 @@ class OpenAgent(loader.ModuleBase):
         message: typ.Message = None,
     ) -> str:
         fmt = "cancelled" if kind == "cancelled" else "result"
+        # Freeze the request duration once it has finished. Re-rendering the
+        # result while paging through history must not keep advancing the timer.
+        if "elapsed" not in state and state.get("start") is not None:
+            state["elapsed"] = max(
+                time.perf_counter() - float(state["start"]), 0.0
+            )
         # Kept so a tool button can re-render the final message on click
         state["last_result"] = {"kind": kind, "text": text, "message": message}
         return render_text(
@@ -301,7 +524,7 @@ class OpenAgent(loader.ModuleBase):
                 text=text,
                 copy_text=text,
                 state=state,
-                extra={"message": message},
+                extra={"message": message, "attached_body": state.get("attached_body")},
             ),
         )
 
@@ -355,9 +578,40 @@ class OpenAgent(loader.ModuleBase):
         self._models_cache = tuple(list_models)
         return self._render_models({"models": list(list_models), "page": 0})
 
-    async def _edit_rich(self, message: Any, text: str) -> bool:
+    async def _prepare_attachments(self, state: dict[str, Any], text: str) -> None:
+        if "<attached-file" not in text.lower():
+            return
+        attachments: dict[str, str] = {}
+        body = render_body(text, MAX_REPLY_CHARS, attachments=attachments)
+        files = []
+        for src, media_id in attachments.items():
+            tag = document_tag(media_id)
+            if tag not in body:
+                continue  # Trimmed out of the visible answer.
+            path = Path(src)
+            if state.get("allow_attachments") and self.config["use_tools"]:
+                try:
+                    path = path.expanduser()
+                    if path.is_absolute() and path.is_file():
+                        files.append(await self.subinline._upload_source_as_rich_file(
+                            media_id, path, "document"
+                        ))
+                        continue
+                except Exception as exc:
+                    self.log.warning("OpenAgent attachment upload failed: %s", exc)
+            error = self.strings("err_attachment", name=path.name)
+            body = body.replace(tag, f"<p>{html.escape(error)}</p>")
+        state["attached_body"] = body
+        state["rich_files"] = files
+
+    async def _edit_rich(
+        self, message: Any, text: str, *, files: list[Any] | None = None
+    ) -> bool:
         try:
-            await message.edit_rich(text)
+            if files:
+                await message.edit_rich(text, files=files, fallback=False)
+            else:
+                await message.edit_rich(text)
             return True
         except Exception as exc:
             self.log.warning("OpenAgent rich message edit failed: %s", exc)
@@ -429,7 +683,7 @@ class OpenAgent(loader.ModuleBase):
         )
 
     async def _handle_context_reset(self, event: typ.Message) -> str:
-        chat_id = "global"
+        chat_id = CHAT_ID
         if chat_id is None:
             return self._build_notice_text(
                 self.strings("err_context_no_chat"),
@@ -456,6 +710,67 @@ class OpenAgent(loader.ModuleBase):
         state["cancelled"] = True
         state["task"].cancel()
         await call.answer(self.strings("cancelling"))
+
+    @loader.callback()
+    async def on_quick_setting(self, call: typ.InlineMessage, data=None) -> None:
+        if not self._is_admin(call) or not isinstance(data, dict):
+            return
+        state = self._request_state(data.get("request_id"))
+        key = data.get("key")
+        if state is None or key not in QUICK_SETTING_KEYS:
+            return
+        async with self._quick_settings_lock:
+            old = self.config[key]
+            # A click on an older panel should only advance the value displayed.
+            if old == data.get("value"):
+                if key == "reasoning_mode":
+                    new = REASONING_MODES[(REASONING_MODES.index(old) + 1) % len(REASONING_MODES)]
+                else:
+                    new = not old
+                self.config[key] = new
+                try:
+                    saved = await self.kernel.save_module_config(self.name, self.config.to_dict())
+                except Exception:
+                    self.log.exception("Could not save QuickSettings")
+                    saved = False
+                if not saved:
+                    self.config[key] = old
+                    await call.answer(self.strings("quick_save_error"))
+        await self._rerender_request(state)
+
+    @loader.callback()
+    async def on_model_picker_toggle(self, call: typ.InlineMessage, data=None) -> None:
+        """Toggle the model picker plate under the status header."""
+        if not self._is_admin(call):
+            return
+
+        state = self._request_state(data)
+        if state is None:
+            return
+        state["model_picker_open"] = not bool(state.get("model_picker_open"))
+        await self._rerender_request(state)
+
+    @loader.callback()
+    async def on_model_pick(self, call: typ.InlineMessage, data=None) -> None:
+        """Apply one of the profile models and close the picker plate."""
+        if not self._is_admin(call):
+            return
+
+        payload = data or {}
+        request_id = payload.get("request_id")
+        model = str(payload.get("model") or "").strip()
+        state = self._request_state(request_id)
+        if state is None or not model:
+            return
+
+        saved, _ = await self._profiles.set_field(
+            self.active_profile_name(), "model", model
+        )
+        if saved:
+            self._provider = None
+            state["model"] = model
+        state["model_picker_open"] = False
+        await self._rerender_request(state)
 
     async def on_supplement(self, event: typ.InlineMessage, text, data=None) -> None:
         """Queue extra user text for a running request (Supplement input button)."""
@@ -491,6 +806,7 @@ class OpenAgent(loader.ModuleBase):
         await self._edit_rich(
             call,
             self._build_result_text(state, last["kind"], last["text"], last["message"]),
+            files=state.get("rich_files"),
         )
 
     @staticmethod
@@ -520,11 +836,15 @@ class OpenAgent(loader.ModuleBase):
 
         await call.answer()
         # Re-run through the normal guest flow, editing the same message
-        call.guest_args = prompt
+        mode = state.get("reasoning_mode") if not from_history else None
+        call.guest_args = f"--{mode} {prompt}" if mode in ("direct", "deep") else prompt
         call.reply_rich = call.edit_rich
         call.reply = call.edit
         try:
-            await self.guest_cmd_agent(call)
+            if not from_history and state.get("checkpoint") is not None:
+                await self._run_request(call, prompt, mode, retry=state)
+            else:
+                await self.guest_cmd_agent(call)
         except Exception as exc:
             await self.kernel.handle_error(
                 exc, message="OpenAgent repeat request failed"
@@ -575,7 +895,10 @@ class OpenAgent(loader.ModuleBase):
 
         state["history_pos"] = pos
         await call.answer()
-        await self._edit_rich(call, self._build_history_text(state))
+        await self._edit_rich(
+            call, self._build_history_text(state),
+            files=state.get("rich_files") if pos == total - 1 else None,
+        )
 
     @loader.callback()
     async def on_change_model(self, call: typ.InlineMessage, data=None) -> None:
@@ -590,19 +913,16 @@ class OpenAgent(loader.ModuleBase):
             model = str(model)
         else:
             state, model = None, str(data)
-        old_model = str(self.config["model"])
-        self.config["model"] = model
-        try:
-            await self.kernel.save_module_config(self.name, self.config.to_dict())
-        except Exception as exc:
-            self.config["model"] = old_model
-            self.log.error("OpenAgent config save failed: %s", exc)
+
+        profile_name = self.active_profile_name()
+        saved, error = await self._profiles.set_field(profile_name, "model", model)
+        if not saved:
             await call.answer(
-                self.strings("err_config_save", error=str(exc)[:MAX_DETAIL_CHARS])
+                self.strings("err_profile_value", error=error), alert=True
             )
             return
 
-        self.kernel.store_module_config_schema(self.name, self.config)
+        self._provider = None
         await call.answer(self.strings("model_changed", model=model))
         if state is not None:
             await self._edit_rich(call, self._render_models(state))
@@ -635,22 +955,167 @@ class OpenAgent(loader.ModuleBase):
         await call.answer()
         await self._edit_rich(call, self._render_models(state))
 
+    def _build_profile_menu_text(self, menu: dict[str, Any]) -> str:
+        """Render the profile menu; ``menu`` carries the live message reference."""
+        menu["profile"] = self.active_profile_name()
+        menu["profile_data"] = self.active_profile_data()
+        return render_text(
+            self,
+            "profile_menu",
+            RenderContext(extra={"menu": menu}),
+        )
+
+    async def _handle_profile_subcommand(self, event: typ.Event, target: str) -> None:
+        """Open the profile menu, optionally switching to ``target`` first."""
+        menu: dict[str, Any] = {
+            "message": None,  # filled after the rich reply is sent
+            "reveal": False,
+            "profile": "",
+            "profile_data": {},
+        }
+        if target:
+            switched = await self._profiles.set_active(target)
+            if not switched:
+                await event.reply_rich(
+                    self._build_notice_text(
+                        self.strings("profile_missing", name=target),
+                        style="danger",
+                        label=self.strings("status_error"),
+                    )
+                )
+                return
+            self._provider = None
+
+        message = await event.reply_rich(self._build_profile_menu_text(menu))
+        menu["message"] = message
+        # Re-render once so the buttons carry the live message reference
+        await self._edit_rich(message, self._build_profile_menu_text(menu))
+
+    @loader.callback()
+    async def on_profile_switch(self, call: typ.InlineMessage, data=None) -> None:
+        """Switch the active profile from the bottom row of the profile menu."""
+        if not self._is_admin(call):
+            return
+
+        payload = data or {}
+        menu = payload.get("menu") or {}
+        name = str(payload.get("profile") or "")
+        if not name:
+            return
+
+        if not await self._profiles.set_active(name):
+            await call.answer(self.strings("profile_missing", name=name), alert=True)
+            return
+
+        self._provider = None
+        await call.answer(self.strings("profile_switched", name=name))
+        await self._edit_rich(call, self._build_profile_menu_text(menu))
+
+    @loader.callback()
+    async def on_profile_reveal(self, call: typ.InlineMessage, data=None) -> None:
+        """Toggle the API key between masked and revealed in the profile menu."""
+        if not self._is_admin(call):
+            return
+
+        payload = data or {}
+        menu = payload.get("menu") or {}
+        menu["reveal"] = not bool(menu.get("reveal"))
+        await call.answer()
+        await self._edit_rich(call, self._build_profile_menu_text(menu))
+
+    async def on_profile_edit(self, call: typ.InlineMessage, text, data=None) -> None:
+        """Set one profile field from the value typed into an input button."""
+        if not self._is_admin(call):
+            return
+
+        payload = data or {}
+        menu = payload.get("menu") or {}
+        field = str(payload.get("field") or "")
+        raw_text = str(text or "").strip()
+
+        value, error = normalize_profile_field(field, raw_text)
+        if not error:
+            profile_name = str(menu.get("profile") or self.active_profile_name())
+            saved, _ = await self._profiles.set_field(profile_name, field, value)
+            if saved:
+                self._provider = None
+
+        message = menu.get("message")
+        if message is not None:
+            await self._edit_rich(message, self._build_profile_menu_text(menu))
+
+    async def on_profile_create(self, call: typ.InlineMessage, text, data=None) -> None:
+        """Create a profile from the name typed into the create input button."""
+        if not self._is_admin(call):
+            return
+
+        payload = data or {}
+        menu = payload.get("menu") or {}
+        name = str(text or "").strip()
+
+        created, _ = await self._profiles.create(name)
+        if created:
+            self._provider = None
+
+        message = menu.get("message")
+        if message is not None:
+            await self._edit_rich(message, self._build_profile_menu_text(menu))
+
+    async def on_profile_delete(self, call: typ.InlineMessage, text, data=None) -> None:
+        """Delete the profile named by the typed text."""
+        if not self._is_admin(call):
+            return
+
+        payload = data or {}
+        menu = payload.get("menu") or {}
+        name = str(text or "").strip()
+        deleted, _ = await self._profiles.delete(name)
+        if deleted:
+            self._provider = None
+
+        message = menu.get("message")
+        if message is not None:
+            await self._edit_rich(message, self._build_profile_menu_text(menu))
+
+    @loader.callback()
+    async def on_profile_cycle(self, call: typ.InlineMessage, data=None) -> None:
+        """Cycle a choice field to the next allowed value."""
+        if not self._is_admin(call):
+            return
+
+        payload = data or {}
+        menu = payload.get("menu") or {}
+        field = str(payload.get("field") or "")
+        choices = self.profile_choices(field)
+        if not choices:
+            return
+
+        current = str(self.profile_value(field) or "")
+        index = choices.index(current) if current in choices else -1
+        next_value = choices[(index + 1) % len(choices)]
+        saved, _ = await self._profiles.set_field(
+            self.active_profile_name(), field, next_value
+        )
+        if saved:
+            self._provider = None
+
+        message = menu.get("message")
+        if message is not None:
+            await self._edit_rich(message, self._build_profile_menu_text(menu))
+
     @loader.guest_command(
         "agent",
-        doc_ru="<запрос> | models | reset - спросить LLM, показать модели, очистить контекст",
-        doc_en="<prompt> | models | reset - ask the LLM, list models, clear context",
+        doc_ru="[--deep | --direct] <запрос> | models | reset | profile [имя]",
+        doc_en="[--deep | --direct] <prompt> | models | reset | profile [name]",
     )
     async def guest_cmd_agent(self, event: typ.Event) -> None:
-        raw = event.guest_args or ""
-        r = getattr(event, "message", None) or event
-        try:
-            reply = await r.get_reply_message()
-        except AttributeError:
-            reply = None
-
-        msg = None
-        if reply is not None:
-            msg = reply.message
+        raw = (event.guest_args or "").strip()
+        reasoning_mode = str(self.config["reasoning_mode"])
+        flag, _, remainder = raw.partition(" ")
+        if flag in ("--deep", "--direct"):
+            reasoning_mode = flag[2:]
+            raw = remainder.lstrip()
+        msg = await resolve_reply_message(event, self._inline_bot_id)
 
         file_text_parts: list[str] = []
         if msg is not None:
@@ -659,7 +1124,7 @@ class OpenAgent(loader.ModuleBase):
                 doc = msg.document
                 # Only process text-based files (by mime type or extension)
                 mime = getattr(doc, "mime_type", "") or ""
-                name = getattr(doc, "file_name", "") or "file"
+                name = msg.file.name or "file"
                 is_text = (
                     mime.startswith("text/")
                     or mime
@@ -693,7 +1158,7 @@ class OpenAgent(loader.ModuleBase):
                 )
                 if is_text:
                     try:
-                        file_bytes = await self.client.download_file(doc, bytes)
+                        file_bytes = await msg.download_media(bytes)
                         content = file_bytes.decode("utf-8", errors="replace")
                         file_text_parts.append(
                             f"\n\n--- Attached file: {name} ({len(content)} chars) ---\n{content}\n--- End of {name} ---"
@@ -716,31 +1181,64 @@ class OpenAgent(loader.ModuleBase):
                     "\n\n[Attached image - vision support depends on the model/provider]"
                 )
 
-        # Combine prompt with file content
-        if file_text_parts:
-            raw = (raw + "".join(file_text_parts)).strip()
+        if not file_text_parts:
+            if not raw:
+                await event.reply_rich(self._build_usage_text())
+                return
 
-        if not raw:
-            await event.reply_rich(self._build_usage_text())
-            return
+            if raw == PROFILE_ARG or raw.startswith(PROFILE_ARG + " "):
+                await self._handle_profile_subcommand(event, raw.partition(" ")[2].strip())
+                return
 
-        if raw == MODELS_ARG:
-            await event.reply_rich(await self._build_models_text())
-            return
+            if raw == MODELS_ARG:
+                await event.reply_rich(await self._build_models_text())
+                return
 
-        if raw.strip().lower() in CONTEXT_RESET_ARGS:
-            await event.reply_rich(await self._handle_context_reset(event))
-            return
+            if raw.lower() in CONTEXT_RESET_ARGS:
+                await event.reply_rich(await self._handle_context_reset(event))
+                return
 
-        if reply is not None:
-            raw = raw + f"\n[reply context]:\n{reply.html_text}"
+        raw = f"[command sender: event.message.id({event.message.id}), event.message.chat_id({event.message.chat_id}) event.message.sender_id({event.message.sender_id})]: {await sender_label(event.message)}\n{raw}"
+        reply_text = msg.html_text if msg is not None else None
+        if msg is not None and (reply_text or file_text_parts):
+            raw += f"\n[reply context: event.id({msg.id}), event.chat_id({msg.chat_id}) event.sender_id({msg.sender_id})]:\n[reply sender]: {await sender_label(msg)}"
+            if reply_text:
+                raw += f"\n{reply_text}"
+            raw += "".join(file_text_parts)
 
+        await self._run_request(event, raw, reasoning_mode)
+
+    async def _run_request(
+        self,
+        event: typ.Event | typ.InlineMessage,
+        raw: str,
+        reasoning_mode: str,
+        *,
+        retry: dict[str, Any] | None = None,
+    ) -> None:
         start = time.perf_counter()
         request_id = uuid.uuid4().hex
-        ttl = int(self.config["timeout"]) + 60
+        agent_timeout = int(self.config["agent_timeout"])
+        ttl = agent_timeout + 60
+        profile_name, profile = self._profiles.active_profile()
+        profile_snapshot = dict(profile)
+        chat_id = CHAT_ID
+        context_enabled = chat_id is not None and bool(self.config["context_enabled"])
         state: dict[str, Any] = {
+            "request_id": request_id,
+            "message": None,
+            "models": [
+                m.strip()
+                for m in str(profile_snapshot.get("models") or "").split(",")
+                if m.strip()
+            ],
+            "model_picker_open": False,
+            "phase": "prepare",
+            "stream_enabled": bool(self.config["stream"]),
+            "reasoning_mode": reasoning_mode,
+            "agent_timeout": agent_timeout,
             "start": start,
-            "model": str(self.config["model"]),
+            "model": str(profile_snapshot.get("model")),
             "provider": self._provider_label(),
             "cancelled": False,
             "ui_alive": True,
@@ -748,9 +1246,18 @@ class OpenAgent(loader.ModuleBase):
             "tool": "",
             "tool_calls": 0,
             "context_window": int(self.config.get("context_window") or 0),
-            "user_id": getattr(event, "sender_id", None)
-            or getattr(getattr(event, "message", None), "sender_id", None),
+            "user_id": retry["user_id"] if retry else event.message.sender_id,
         }
+        checkpoint = None
+        tool_event = event
+        if retry is not None:
+            checkpoint = copy.deepcopy(retry["checkpoint"])
+            tool_event = retry["tool_event"]
+            for key in ("tool_calls", "todos", "supplements"):
+                if key in retry:
+                    state[key] = copy.deepcopy(retry[key])
+        state["tool_event"] = tool_event
+        task = None
         try:
             cancel_button = self.Button.rich.inline(
                 self.strings("btn_cancel"),
@@ -772,13 +1279,18 @@ class OpenAgent(loader.ModuleBase):
             )
 
             message = await event.reply_rich(self._build_progress_text(state))
+            state["message"] = message
 
-            chat_id = CHAT_ID
-            context_enabled = chat_id is not None and bool(
-                self.config["context_enabled"]
-            )
-
-            history = await self._context_store.load(chat_id) if context_enabled else []
+            context_size = int(self.config["context_size"])
+            conversation = None
+            if context_enabled:
+                if checkpoint is not None:
+                    conversation = checkpoint.conversation
+                else:
+                    conversation = await self._context_store.snapshot(
+                        chat_id, limit_turns=context_size
+                    )
+            history = conversation.history if conversation is not None else []
             state["context_count"] = len(history) // 2
             # Tokens of the earlier requests in this chat (the pill adds the live one)
             state["chat_tokens_base"] = (
@@ -789,13 +1301,17 @@ class OpenAgent(loader.ModuleBase):
                 state["history"] = history
                 state["history_pos"] = max(len(history) // 2 - 1, 0)
             task = asyncio.create_task(
-                self._chat_with_tools(raw, history, state, message, event, chat_id)
+                self._chat_with_tools(
+                    raw, conversation, state, message, tool_event, chat_id,
+                    profile_snapshot, checkpoint=checkpoint,
+                )
             )
             state["task"] = task
             self._active_requests[request_id] = state
 
         except BaseException:
-            task.cancel()
+            if task is not None:
+                task.cancel()
             self._active_requests.pop(request_id, None)
             raise
 
@@ -828,17 +1344,31 @@ class OpenAgent(loader.ModuleBase):
         else:
             if context_enabled:
                 state["context_count"] = await self._context_store.append(
-                    chat_id, raw, text, state.get("exchange_tools") or None
+                    chat_id,
+                    state["prompt"],
+                    text,
+                    state.get("exchange_tools") or None,
+                    limit_turns=context_size,
                 )
                 # Snapshot for the history pager: stable even if later requests
                 # append to the stored context
-                state["history"] = await self._context_store.load(chat_id)
+                state["history"] = await self._context_store.load(
+                    chat_id, limit_turns=context_size
+                )
                 state["history_pos"] = len(state["history"]) // 2 - 1
+            await self._prepare_attachments(state, text)
             await self._edit_rich(
-                message, self._build_result_text(state, "done", text, message=message)
+                message, self._build_result_text(state, "done", text, message=message),
+                files=state.get("rich_files"),
             )
         finally:
             self._active_requests.pop(request_id, None)
+            state.pop("active_messages", None)
+            if "checkpoint" not in state:
+                state.pop("tool_event", None)
+            self._finished_requests[request_id] = state
+            while len(self._finished_requests) > 10:
+                self._finished_requests.pop(next(iter(self._finished_requests)))
             if not task.done():
                 task.cancel()
             # Spent tokens count even when the request failed or was cancelled

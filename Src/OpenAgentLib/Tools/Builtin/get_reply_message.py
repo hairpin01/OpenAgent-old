@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..core import AgentPlugin, Tool, ToolContext
+from ...reply_context import resolve_reply_message
 
 
 async def handle(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -13,13 +14,9 @@ async def handle(ctx: ToolContext, args: dict[str, Any]) -> str:
     if client is None and event is None:
         raise ValueError("no Telegram client or event in this context")
 
-    reply = None
-
     if event is None:
         raise ValueError("no Telegram event in this context")
-    msg = getattr(event, "message", None) or event
-    if hasattr(msg, "get_reply_message"):
-        reply = await msg.get_reply_message()
+    reply = await resolve_reply_message(event, ctx.inline_bot_id)
 
     if reply is None:
         return (

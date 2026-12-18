@@ -9,16 +9,31 @@ telegram UI or the harness loop.
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
+from collections import defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
 from Settings import (
     CONTEXT_TOOL_RECORD_CHARS,
-    MAX_CONTEXT_MESSAGES,
     RICH_HTML_RULES,
     TOOL_RULES,
 )
 from .Tools import Tool
+
+
+@dataclass
+class Conversation:
+    history: list[dict[str, Any]] = field(default_factory=list)
+    summary: str = ""
+
+    def summary_messages(self) -> list[dict[str, str]]:
+        # Summaries may quote user input. Keep them outside system instructions.
+        if not self.summary:
+            return []
+        return [{"role": "assistant", "content": f"[Earlier conversation summary]\n{self.summary}"}]
 
 
 class ContextStore:
@@ -28,11 +43,7 @@ class ContextStore:
         self._db = db
         self._prefix = prefix
         self._log = log
-
-    @staticmethod
-    def limit_messages() -> int:
-        """Messages kept in context; 0 in config means unlimited (hard cap)."""
-        return MAX_CONTEXT_MESSAGES * 2
+        self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     def _key(self, chat_id: int | str) -> str:
         return f"ctx_{chat_id}"
@@ -53,27 +64,37 @@ class ContextStore:
 
     async def add_usage(self, chat_id: int | str, tokens: int) -> int:
         """Add ``tokens`` to the chat total and return the new total."""
-        total = await self.load_usage(chat_id) + max(int(tokens), 0)
-        try:
-            await self._db.db_set(self._prefix, self._usage_key(chat_id), total)
-        except Exception as exc:
-            self._log.error("OpenAgent usage save failed: %s", exc)
-        return total
+        async with self._locks[self._key(chat_id)]:
+            total = await self.load_usage(chat_id) + max(int(tokens), 0)
+            try:
+                await self._db.db_set(self._prefix, self._usage_key(chat_id), total)
+            except Exception as exc:
+                self._log.error("OpenAgent usage save failed: %s", exc)
+            return total
 
-    async def load(self, chat_id: int | str) -> list[dict[str, Any]]:
+    async def load(
+        self, chat_id: int | str, *, limit_turns: int = 0
+    ) -> list[dict[str, Any]]:
+        return (await self.snapshot(chat_id, limit_turns=limit_turns)).history
+
+    async def snapshot(
+        self, chat_id: int | str, *, limit_turns: int = 0, strict: bool = False
+    ) -> Conversation:
         try:
             raw = await self._db.db_get(self._prefix, self._key(chat_id))
         except Exception as exc:
             self._log.error("OpenAgent context load failed: %s", exc)
-            return []
+            if strict:
+                raise
+            return Conversation()
 
         if raw is None:
-            return []
+            return Conversation()
 
         if isinstance(raw, str):
             s = raw.strip()
             if not s:
-                return []
+                return Conversation()
             try:
                 raw = json.loads(s)
             except ValueError:
@@ -81,13 +102,24 @@ class ContextStore:
                     raw = ast.literal_eval(s)
                 except (ValueError, SyntaxError):
                     self._log.error("OpenAgent ctx unparsable: %r", raw[:200])
-                    return []
+                    if strict:
+                        raise ValueError(
+                            "Stored OpenAgent context is unparsable"
+                        ) from None
+                    return Conversation()
 
-        if not isinstance(raw, list):
-            return []
+        # Legacy rows contain just a list of user/assistant pairs.
+        summary = ""
+        if isinstance(raw, dict):
+            summary = raw.get("summary", "")
+            raw = raw.get("history")
+        if not isinstance(raw, list) or not isinstance(summary, str):
+            if strict:
+                raise ValueError("Invalid stored OpenAgent conversation")
+            return Conversation()
 
-        limit = self.limit_messages()
         out: list[dict[str, Any]] = []
+        pending_user = None
         for item in raw:
             if not isinstance(item, dict):
                 continue
@@ -97,28 +129,47 @@ class ContextStore:
                 entry: dict[str, Any] = {"role": role, "content": content}
                 if isinstance(item.get("tools"), list):
                     entry["tools"] = item["tools"]
-                out.append(entry)
-        out = out[-limit:]
-        if len(out) % 2:
-            out = out[1:]  # keep user/assistant pairs aligned
-        return out
+                if role == "user":
+                    pending_user = entry
+                elif pending_user is not None:
+                    out.extend((pending_user, entry))
+                    pending_user = None
+        if limit_turns > 0:
+            out = out[-2 * limit_turns :]
+        return Conversation(out, summary)
 
-    async def save(self, chat_id: int | str, history: list[dict[str, str]]) -> None:
-        try:
-            await self._db.db_set(self._prefix, self._key(chat_id), history)
-        except Exception as exc:
-            self._log.error("OpenAgent context save failed: %s", exc)
+    async def _save(self, chat_id: int | str, value: Conversation) -> None:
+        # One row keeps the summary and its remaining turns consistent.
+        payload = {"summary": value.summary, "history": value.history}
+        await self._db.db_set(self._prefix, self._key(chat_id), payload)
+
+    async def replace(
+        self, chat_id: int | str, expected: Conversation, updated: Conversation
+    ) -> None:
+        """Commit only if the loaded window still matches this request."""
+        async with self._locks[self._key(chat_id)]:
+            current = await self.snapshot(chat_id, strict=True)
+            offset = len(current.history) - len(expected.history)
+            if (
+                offset < 0
+                or current.summary != expected.summary
+                or current.history[offset:] != expected.history
+            ):
+                raise RuntimeError("Conversation changed during this request. Retry with fresh history.")
+            await self._save(chat_id, Conversation(
+                current.history[:offset] + updated.history, updated.summary
+            ))
 
     async def clear(self, chat_id: int | str) -> int:
-        history = await self.load(chat_id)
-        removed = len(history)
-        if removed:
-            await self.save(chat_id, [])
-        try:
-            await self._db.db_set(self._prefix, self._usage_key(chat_id), 0)
-        except Exception as exc:
-            self._log.error("OpenAgent usage reset failed: %s", exc)
-        return removed
+        async with self._locks[self._key(chat_id)]:
+            current = await self.snapshot(chat_id, strict=True)
+            removed = len(current.history) + bool(current.summary)
+            await self._save(chat_id, Conversation())
+            try:
+                await self._db.db_set(self._prefix, self._usage_key(chat_id), 0)
+            except Exception as exc:
+                self._log.error("OpenAgent usage reset failed: %s", exc)
+            return removed
 
     async def append(
         self,
@@ -126,20 +177,20 @@ class ContextStore:
         prompt: str,
         answer: str,
         tools_record: list[dict[str, str]] | None = None,
+        *,
+        limit_turns: int = 0,
     ) -> int:
-        history = await self.load(chat_id)
-        answer_entry: dict[str, Any] = {"role": "assistant", "content": answer}
-        if tools_record:
-            answer_entry["tools"] = tools_record
-        history.append({"role": "user", "content": prompt})
-        history.append(answer_entry)
-        limit = self.limit_messages()
-        if len(history) > limit:
-            history = history[-limit:]
-            if len(history) % 2:
-                history = history[1:]  # keep user/assistant pairs aligned
-        await self.save(chat_id, history)
-        return len(history) // 2
+        async with self._locks[self._key(chat_id)]:
+            current = await self.snapshot(chat_id, limit_turns=limit_turns, strict=True)
+            history = current.history
+            answer_entry: dict[str, Any] = {"role": "assistant", "content": answer}
+            if tools_record:
+                answer_entry["tools"] = tools_record
+            history.extend(({"role": "user", "content": prompt}, answer_entry))
+            if limit_turns > 0:
+                history = history[-2 * limit_turns :]
+            await self._save(chat_id, Conversation(history, current.summary))
+            return len(history) // 2
 
 
 def history_to_messages(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -181,12 +232,32 @@ def history_to_messages(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _format_system_prompt_modules(
+    modules: list[tuple[str, Mapping[str, Any] | str]],
+) -> str:
+    """Render request-scoped plugin modules as ``[name]`` blocks."""
+    blocks: list[str] = []
+    for name, values in modules:
+        lines = [f"[{name}]"]
+        if isinstance(values, Mapping):
+            lines.extend(f"{key}: {value}" for key, value in values.items())
+        else:
+            text = str(values).strip()
+            if text:
+                lines.append(text)
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
 def build_messages(
     system_prompt: str,
     tool_rules: bool,
     tools: list[Tool],
     history: list[dict[str, Any]],
     prompt: str,
+    system_prompt_modules: list[tuple[str, Mapping[str, Any] | str]] | None = None,
+    *,
+    summary: str = "",
 ) -> list[dict[str, Any]]:
     """Assemble the provider message list for one request."""
     system = str(system_prompt).strip()
@@ -197,8 +268,13 @@ def build_messages(
         rules += f"\n<tool-rules>{TOOL_RULES.format(tools=listing)}</tool-rules>"
     if system:
         rules += "\nUser system prompt:\n<user-prompt>" + system + "</user-prompt>"
+    if system_prompt_modules:
+        modules = _format_system_prompt_modules(system_prompt_modules)
+        if modules:
+            rules += "\n" + modules
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": rules}]
+    messages.extend(Conversation(history, summary).summary_messages())
     messages.extend(history_to_messages(history))
     messages.append({"role": "user", "content": prompt})
     return messages

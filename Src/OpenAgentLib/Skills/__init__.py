@@ -10,7 +10,7 @@ from typing import TextIO
 
 import yaml
 
-from . import openagent_editor
+from . import chat_admin, openagent_editor
 
 ROOTS = (Path(__file__).parent, Path.home() / ".openagent" / "skills")
 HEADER_LIMIT = 16384
@@ -70,7 +70,10 @@ def discover(logger: logging.Logger) -> dict[str, Skill]:
     skills = {
         openagent_editor.SKILL_NAME: Skill(
             None, openagent_editor.SKILL_DESCRIPTION, openagent_editor.SKILL_TEXT
-        )
+        ),
+        chat_admin.SKILL_NAME: Skill(
+            None, chat_admin.SKILL_DESCRIPTION, chat_admin.SKILL_TEXT
+        ),
     }
     for root in ROOTS:
         try:

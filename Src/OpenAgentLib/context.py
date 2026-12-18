@@ -290,6 +290,7 @@ def build_messages(
     system_prompt_modules: list[tuple[str, Mapping[str, Any] | str]] | None = None,
     *,
     summary: str = "",
+    prompt_content: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Assemble the provider message list for one request."""
     system = str(system_prompt).strip()
@@ -308,5 +309,8 @@ def build_messages(
     messages: list[dict[str, Any]] = [{"role": "system", "content": rules}]
     messages.extend(Conversation(history, summary).summary_messages())
     messages.extend(history_to_messages(history))
-    messages.append({"role": "user", "content": prompt})
+    messages.append({
+        "role": "user",
+        "content": prompt_content if prompt_content is not None else prompt,
+    })
     return messages

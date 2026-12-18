@@ -80,6 +80,7 @@ from .OpenAgentLib.providers import OpenAIProvider
 # Chat context: DB history store + provider message building
 from .OpenAgentLib.context import ContextStore, Conversation, build_messages
 from .OpenAgentLib.reply_context import resolve_reply_message, sender_label
+from .OpenAgentLib.vision import ImageInput, attach_images, image_mime_type, prepare_image
 
 # Text rendering
 from .OpenAgentLib.Format.RichBoby import document_tag, render_body
@@ -370,6 +371,7 @@ class OpenAgent(loader.ModuleBase):
         chat_id: int | str,
         profile: dict[str, Any],
         checkpoint: RunCheckpoint | None = None,
+        images: list[ImageInput] | None = None,
     ) -> str:
         """Thin UI adapter over the provider-agnostic harness loop.
 
@@ -468,6 +470,7 @@ class OpenAgent(loader.ModuleBase):
                 prompt,
                 tool_context.system_prompt_modules,
                 summary=conversation.summary if conversation is not None else "",
+                prompt_content=attach_images(prompt, images or []) if images else None,
             )
         else:
             messages = checkpoint.messages
@@ -1253,9 +1256,17 @@ class OpenAgent(loader.ModuleBase):
         msg = await resolve_reply_message(event, self._inline_bot_id)
 
         file_text_parts: list[str] = []
+        images: list[ImageInput] = []
         if msg is not None:
+            image_mime = image_mime_type(msg)
+            if image_mime:
+                try:
+                    images.append(prepare_image(await msg.download_media(bytes), image_mime))
+                    file_text_parts.append(f"\n\n[Attached image: {image_mime}]")
+                except Exception as exc:
+                    file_text_parts.append(f"\n\n[Attached image - could not read: {exc}]")
             # Handle document (file)
-            if getattr(msg, "document", None):
+            elif getattr(msg, "document", None):
                 doc = msg.document
                 # Only process text-based files (by mime type or extension)
                 mime = getattr(doc, "mime_type", "") or ""
@@ -1310,12 +1321,6 @@ class OpenAgent(loader.ModuleBase):
                         f"\n\n[Attached file: {name} (type: {mime or 'unknown'}) - binary file, not processed]"
                     )
 
-            # Handle photo (image)
-            elif getattr(msg, "photo", None):
-                file_text_parts.append(
-                    "\n\n[Attached image - vision support depends on the model/provider]"
-                )
-
         if not file_text_parts:
             if not raw:
                 await event.reply_rich(self._build_usage_text())
@@ -1341,7 +1346,7 @@ class OpenAgent(loader.ModuleBase):
                 raw += f"\n{reply_text}"
             raw += "".join(file_text_parts)
 
-        await self._run_request(event, raw, reasoning_mode)
+        await self._run_request(event, raw, reasoning_mode, images=images)
 
     async def _run_request(
         self,
@@ -1350,6 +1355,7 @@ class OpenAgent(loader.ModuleBase):
         reasoning_mode: str,
         *,
         retry: dict[str, Any] | None = None,
+        images: list[ImageInput] | None = None,
     ) -> None:
         start = time.perf_counter()
         request_id = uuid.uuid4().hex
@@ -1384,6 +1390,7 @@ class OpenAgent(loader.ModuleBase):
             "reasoning_text": "",
             "context_window": int(self.config.get("context_window") or 0),
             "user_id": retry["user_id"] if retry else event.message.sender_id,
+            "images": images if images is not None else (retry or {}).get("images") or [],
         }
         checkpoint = None
         tool_event = event
@@ -1424,6 +1431,7 @@ class OpenAgent(loader.ModuleBase):
                 self._chat_with_tools(
                     raw, conversation, state, message, tool_event, chat_id,
                     profile_snapshot, checkpoint=checkpoint,
+                    images=state.get("images"),
                 )
             )
             state["task"] = task

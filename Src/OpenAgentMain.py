@@ -87,7 +87,7 @@ from .OpenAgentLib.Format.TextRender import RenderContext, render as render_text
 
 class OpenAgent(loader.ModuleBase):
     name = "OpenAgent"
-    version = "1.0.0"
+    version = "2.0.0"
     author = "@hairpin00"
     description: dict[str, str] = {
         "ru": "mini клиент LLM (OpenAI-совместимый API)",

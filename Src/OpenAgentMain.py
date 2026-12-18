@@ -1161,7 +1161,7 @@ class OpenAgent(loader.ModuleBase):
                         file_bytes = await msg.download_media(bytes)
                         content = file_bytes.decode("utf-8", errors="replace")
                         file_text_parts.append(
-                            f"\n\n--- Attached file: {name} ({len(content)} chars) ---\n{content}\n--- End of {name} ---"
+                            f"\n\n--- Attached file: {name} ({len(content)} chars) ---\n{'Use tool: get_reply_media. limit chars: 1000 in prompt' if len(content) >= 1000 else content}\n--- End of {name} ---"
                         )
                     except Exception as exc:
                         self.log.debug(

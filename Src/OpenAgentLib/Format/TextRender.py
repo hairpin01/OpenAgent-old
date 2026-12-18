@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, TYPE_CHECKING
 
-from Settings import CUSTOM_EMOJI, MAX_REPLY_CHARS, PROFILE_TTL
+from Settings import CHAT_ID, CUSTOM_EMOJI, MAX_REPLY_CHARS, PROFILE_TTL
 
 if TYPE_CHECKING:
     from OpenAgentMain import OpenAgent
@@ -730,7 +730,7 @@ def _profile_display_value(field: str, value: Any, reveal: bool) -> str:
 @text_module("chat_menu_body")
 def _chat_menu_body(agent: "OpenAgent", ctx: RenderContext) -> str:
     menu = ctx.extra["menu"]
-    header = render(agent, "notice", RenderContext(
+    header = _standalone_header(agent, RenderContext(
         extra={"label": "History", "style": "success"}
     ))
     rows = [header, "<ul>"]
@@ -740,7 +740,20 @@ def _chat_menu_body(agent: "OpenAgent", ctx: RenderContext) -> str:
             name, agent.on_chat_select, data={"menu": menu, "key": key},
             style="primary", html_tag=True,
         )
-        rows.append(f"<li>{marker}{button}</li>")
+        actions = [button]
+        if key != CHAT_ID:
+            confirming = menu.get("delete_key") == key
+            actions.append(agent.Button.rich.inline(
+                agent.strings("btn_chat_confirm" if confirming else "btn_chat_delete"),
+                agent.on_chat_delete, data={"menu": menu, "key": key, "confirm": confirming},
+                style="danger", html_tag=True,
+            ))
+            if confirming:
+                actions.append(agent.Button.rich.inline(
+                    agent.strings("btn_cancel"), agent.on_chat_delete,
+                    data={"menu": menu, "key": ""}, style="primary", html_tag=True,
+                ))
+        rows.append(f"<li>{marker}{' '.join(actions)}</li>")
     create = agent.Button.rich.input(
         agent.strings("btn_chat_new"), agent.on_chat_create,
         data={"menu": menu}, style="success", html_tag=True,

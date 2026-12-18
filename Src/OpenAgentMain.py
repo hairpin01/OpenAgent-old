@@ -2,6 +2,7 @@ from __future__ import annotations
 
 # Standard library
 import asyncio
+import tempfile
 import copy
 import html
 import time
@@ -82,6 +83,7 @@ from .OpenAgentLib.reply_context import resolve_reply_message, sender_label
 
 # Text rendering
 from .OpenAgentLib.Format.RichBoby import document_tag, render_body
+from .OpenAgentLib.archive import stage_file
 from .OpenAgentLib.Format.TextRender import (
     RenderContext,
     prepare_request_buttons,
@@ -429,7 +431,10 @@ class OpenAgent(loader.ModuleBase):
                 state["phase"] = "reasoning"
 
         tools = self._tools if self.config["use_tools"] else []
-        state["allow_attachments"] = bool(tools) and state["user_id"] == self.kernel.ADMIN_ID
+        can_manage = bool(tools) and state["user_id"] == self.kernel.ADMIN_ID
+        if not can_manage:
+            tools = [tool for tool in tools if tool.name != "manage_chat"]
+        state["allow_attachments"] = can_manage
         tool_context = ToolContext(
             logger=self.log,
             container=create_container(
@@ -447,6 +452,7 @@ class OpenAgent(loader.ModuleBase):
                 self._http, profile, self.strings, self.log
             ),
             context_store=self._context_store if conversation is not None else None,
+            manage_chat=self._manage_chat if can_manage else None,
             conversation=conversation,
             current_prompt=checkpoint.prompt if checkpoint else None,
             tools=tools,
@@ -595,13 +601,16 @@ class OpenAgent(loader.ModuleBase):
         self._models_cache = tuple(list_models)
         return self._render_models({"models": list(list_models), "page": 0})
 
-    async def _prepare_attachments(self, state: dict[str, Any], text: str) -> None:
+    async def _prepare_attachments(
+        self, state: dict[str, Any], text: str, directory: Path | None = None
+    ) -> list[tuple[Path, str, int]]:
         if "<attached-file" not in text.lower():
-            return
+            return []
+        uploaded = []
         attachments: dict[str, str] = {}
         body = render_body(text, MAX_REPLY_CHARS, attachments=attachments)
         files = []
-        for src, media_id in attachments.items():
+        for index, (src, media_id) in enumerate(attachments.items()):
             tag = document_tag(media_id)
             if tag not in body:
                 continue  # Trimmed out of the visible answer.
@@ -610,9 +619,18 @@ class OpenAgent(loader.ModuleBase):
                 try:
                     path = path.expanduser()
                     if path.is_absolute() and path.is_file():
+                        staged = None
+                        if directory is not None:
+                            try:
+                                staged = await asyncio.to_thread(stage_file, path, directory, index)
+                                path = staged[0]
+                            except OSError as exc:
+                                self.log.warning("OpenAgent attachment staging failed: %s", exc)
                         files.append(await self.subinline._upload_source_as_rich_file(
                             media_id, path, "document"
                         ))
+                        if staged:
+                            uploaded.append(staged)
                         continue
                 except Exception as exc:
                     self.log.warning("OpenAgent attachment upload failed: %s", exc)
@@ -620,6 +638,7 @@ class OpenAgent(loader.ModuleBase):
             body = body.replace(tag, f"<p>{html.escape(error)}</p>")
         state["attached_body"] = body
         state["rich_files"] = files
+        return uploaded
 
     async def _edit_rich(
         self, message: Any, text: str, *, files: list[Any] | None = None
@@ -851,6 +870,9 @@ class OpenAgent(loader.ModuleBase):
             return
 
         state, from_history = data
+        if state.get('history_key', CHAT_ID) not in self._chats:
+            await call.answer(self.strings('chat_deleted'))
+            return
         prompt = self._repeat_prompt(state, bool(from_history))
         if not prompt:
             await call.answer(self.strings("repeat_empty"))
@@ -907,6 +929,9 @@ class OpenAgent(loader.ModuleBase):
             return
 
         state, step = data
+        if state.get('history_key', CHAT_ID) not in self._chats:
+            await call.answer(self.strings('chat_deleted'))
+            return
         total = len(state.get("history") or []) // 2
         pos = int(state.get("history_pos", total - 1)) + step
         if pos < 0:
@@ -989,12 +1014,7 @@ class OpenAgent(loader.ModuleBase):
         )
 
     async def _load_chats(self) -> None:
-        import json
-
-        saved = await self.db.db_get(self.name.lower(), "history_chats")
-        if isinstance(saved, str):
-            saved = json.loads(saved)
-        saved = saved or {}
+        saved = await self._context_store.initialize(CHAT_ID)
         self._chats = {CHAT_ID: CHAT_ID, **saved.get("chats", {})}
         active = saved.get("active")
         self._active_chat = active if active in self._chats else CHAT_ID
@@ -1010,8 +1030,49 @@ class OpenAgent(loader.ModuleBase):
                     key = existing
             if key not in chats:
                 return
-            await self.db.db_set(self.name.lower(), "history_chats", {"chats": chats, "active": key})
+            await self._context_store.archive.save("history_chats", {"chats": chats, "active": key})
             self._chats, self._active_chat = chats, key
+
+    async def _delete_chat(self, key: str) -> bool:
+        async with self._chat_lock:
+            if key == CHAT_ID or key not in self._chats:
+                return False
+            chats = self._chats.copy()
+            del chats[key]
+            active = CHAT_ID if key == self._active_chat else self._active_chat
+            await self._context_store.delete_chat(key, {'chats': chats, 'active': active})
+            self._chats, self._active_chat = chats, active
+            return True
+
+    async def _manage_chat(self, action: str, name: str) -> str:
+        if action == 'current':
+            return self._chats[self._active_chat]
+        name = ' '.join(name.split())
+        if not name or len(name) > 48 or any(c in name for c in '<>&'):
+            return 'Error: invalid chat name.'
+        key = next((k for k, v in self._chats.items() if v.casefold() == name.casefold()), None)
+        if action == 'create':
+            if key is not None:
+                return 'Error: chat already exists.'
+            await self._select_chat('chat_' + uuid.uuid4().hex, name)
+            return f'Created and selected: {name}'
+        if action == 'delete' and key is not None and await self._delete_chat(key):
+            return f'Deleted: {name}'
+        return 'Error: chat not found or protected.'
+
+    @loader.callback()
+    async def on_chat_delete(self, call: typ.InlineMessage, data: dict[str, Any] | None = None) -> None:
+        if not self._is_admin(call) or not data:
+            return
+        menu, key = data['menu'], data['key']
+        pending = menu.pop('delete_key', None)
+        if data.get('confirm'):
+            if key == pending:
+                await self._delete_chat(key)
+        elif key in self._chats and key != CHAT_ID:
+            menu['delete_key'] = key
+        await call.answer()
+        await call.edit_rich(self._chat_menu(menu))
 
     def _chat_menu(self, menu: dict[str, Any]) -> str:
         return render_text(self, "chat_menu", RenderContext(extra={"menu": menu}))
@@ -1020,6 +1081,7 @@ class OpenAgent(loader.ModuleBase):
     async def on_chat_select(self, call: typ.InlineMessage, data: dict[str, Any] | None = None) -> None:
         if not self._is_admin(call) or not data:
             return
+        data['menu'].pop('delete_key', None)
         await self._select_chat(data["key"])
         await call.answer()
         await call.edit_rich(self._chat_menu(data["menu"]))
@@ -1027,11 +1089,9 @@ class OpenAgent(loader.ModuleBase):
     async def on_chat_create(self, call: typ.InlineMessage, text: str, data: dict[str, Any] | None = None) -> None:
         if not self._is_admin(call) or not data:
             return
-        name = " ".join(text.split())
-        if not name or len(name) > 48 or any(c in name for c in "<>&"):
-            return
-        await self._select_chat("chat_" + uuid.uuid4().hex, name)
+        await self._manage_chat('create', text)
         menu = data["menu"]
+        menu.pop('delete_key', None)
         await self._edit_rich(menu["message"], self._chat_menu(menu))
 
     async def _handle_profile_subcommand(self, event: typ.Event, target: str) -> None:
@@ -1402,21 +1462,30 @@ class OpenAgent(loader.ModuleBase):
                 ),
             )
         else:
+            staging = None
+            try:
+                if context_enabled and "<attached-file" in text.lower():
+                    try:
+                        staging = await asyncio.to_thread(tempfile.TemporaryDirectory, dir=Path.home() / '.openagent')
+                    except OSError as exc:
+                        self.log.warning('OpenAgent attachment staging unavailable: %s', exc)
+                uploaded = await self._prepare_attachments(state, text, Path(staging.name) if staging else None)
+                if context_enabled:
+                    state["context_count"] = await self._context_store.append(
+                        chat_id, state["prompt"], text, state.get("exchange_tools") or None,
+                        limit_turns=context_size, files=uploaded,
+                    )
+            finally:
+                if staging is not None:
+                    await asyncio.to_thread(staging.cleanup)
             if context_enabled:
-                state["context_count"] = await self._context_store.append(
-                    chat_id,
-                    state["prompt"],
-                    text,
-                    state.get("exchange_tools") or None,
-                    limit_turns=context_size,
-                )
                 # Snapshot for the history pager: stable even if later requests
                 # append to the stored context
                 state["history"] = await self._context_store.load(
                     chat_id, limit_turns=context_size
                 )
                 state["history_pos"] = len(state["history"]) // 2 - 1
-            await self._prepare_attachments(state, text)
+
             await self._edit_rich(
                 message, self._build_result_text(state, "done", text, message=message),
                 files=state.get("rich_files"),

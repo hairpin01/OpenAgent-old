@@ -10,6 +10,8 @@ from typing import TextIO
 
 import yaml
 
+from . import openagent_editor
+
 ROOTS = (Path(__file__).parent, Path.home() / ".openagent" / "skills")
 HEADER_LIMIT = 16384
 
@@ -32,10 +34,13 @@ def _header(stream: TextIO) -> str:
 
 @dataclass(frozen=True, slots=True)
 class Skill:
-    path: Path
+    path: Path | None
     description: str
+    text: str = ""
 
     def read(self, offset: int, limit: int) -> str:
+        if self.path is None:
+            return self.text[offset:offset + limit]
         with self.path.open(encoding="utf-8-sig") as stream:
             _header(stream)
             while offset:
@@ -62,7 +67,11 @@ def _metadata(path: Path) -> Skill:
 
 def discover(logger: logging.Logger) -> dict[str, Skill]:
     """Keep the first valid definition, giving bundled skills precedence."""
-    skills = {}
+    skills = {
+        openagent_editor.SKILL_NAME: Skill(
+            None, openagent_editor.SKILL_DESCRIPTION, openagent_editor.SKILL_TEXT
+        )
+    }
     for root in ROOTS:
         try:
             directories = sorted(root.iterdir())

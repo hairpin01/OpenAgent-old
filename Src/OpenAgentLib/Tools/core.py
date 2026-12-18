@@ -174,6 +174,7 @@ class ToolContext:
     conversation: Conversation | None = None
     current_prompt: dict[str, Any] | None = None
     container: Container = field(default_factory=DisabledContainer)
+    manage_chat: Callable[[str, str], Awaitable[str]] | None = None
 
     def add_module(
         self,

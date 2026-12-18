@@ -50,7 +50,8 @@ class LoadSkill(AgentPlugin):
             return "Expected a non-negative integer offset."
 
         skill = catalog[name]
-        header = f"Skill: {name}\nBase directory: {skill.path.parent}\n\n"
+        location = f"Base directory: {skill.path.parent}" if skill.path else "Built-in skill"
+        header = f"Skill: {name}\n{location}\n\n"
         # Reserve space for the continuation marker before dispatcher clipping.
         limit = MAX_TOOL_OUTPUT_CHARS - len(header) - 96
         if limit <= 0:

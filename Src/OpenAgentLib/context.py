@@ -1,7 +1,7 @@
 """Chat context: DB-backed history store and provider message building.
 
 ``ContextStore`` keeps the (user, assistant) pairs of one conversation in
-the cubkit DB; ``build_messages`` turns a config + history + prompt into
+SQLite; ``build_messages`` turns a config + history + prompt into
 the message list the provider receives. Neither part knows about the
 telegram UI or the harness loop.
 """
@@ -11,7 +11,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
-import sqlite3
+from pathlib import Path
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -47,6 +47,8 @@ class ContextStore:
         self._prefix = prefix
         self._log = log
         self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        # In-flight requests can outlive a deleted chat. Its UUID is never reused.
+        self._deleted: set[str] = set()
 
     def _key(self, chat_id: int | str) -> str:
         return f"ctx_{chat_id}"
@@ -54,25 +56,36 @@ class ContextStore:
     def _usage_key(self, chat_id: int | str) -> str:
         return f"usage_{chat_id}"
 
+    async def initialize(self, default: str) -> dict[str, Any]:
+        registry = await self.archive.get('history_chats')
+        if registry is not None:
+            return registry
+        saved = await self._db.db_get(self._prefix, 'history_chats')
+        if isinstance(saved, str):
+            saved = json.loads(saved)
+        saved = saved or {}
+        chats = {default: default, **saved.get('chats', {})}
+        active = saved.get('active')
+        values = {'history_chats': {'chats': chats, 'active': active if active in chats else default}}
+        for chat in chats:
+            key = self._key(chat)
+            raw = await self._db.db_get(self._prefix, key)
+            conversation = self._decode(raw, strict=True)
+            values[key] = {'history': conversation.history, 'summary': conversation.summary}
+            usage = self._usage_key(chat)
+            values[usage] = max(0, int(await self._db.db_get(self._prefix, usage) or 0))
+        await asyncio.to_thread(self.archive.migrate, values)
+        return await self.archive.get('history_chats')
+
     async def load_usage(self, chat_id: int | str) -> int:
-        """Tokens spent by all requests of this chat since the last reset."""
-        try:
-            raw = await self._db.db_get(self._prefix, self._usage_key(chat_id))
-            return max(int(raw or 0), 0)
-        except (TypeError, ValueError):
-            return 0
-        except Exception as exc:
-            self._log.error("OpenAgent usage load failed: %s", exc)
-            return 0
+        return int(await self.archive.get(self._usage_key(chat_id)) or 0)
 
     async def add_usage(self, chat_id: int | str, tokens: int) -> int:
-        """Add ``tokens`` to the chat total and return the new total."""
         async with self._locks[self._key(chat_id)]:
+            if str(chat_id) in self._deleted:
+                return 0
             total = await self.load_usage(chat_id) + max(int(tokens), 0)
-            try:
-                await self._db.db_set(self._prefix, self._usage_key(chat_id), total)
-            except Exception as exc:
-                self._log.error("OpenAgent usage save failed: %s", exc)
+            await self.archive.save(self._usage_key(chat_id), total)
             return total
 
     async def load(
@@ -84,13 +97,16 @@ class ContextStore:
         self, chat_id: int | str, *, limit_turns: int = 0, strict: bool = False
     ) -> Conversation:
         try:
-            raw = await self._db.db_get(self._prefix, self._key(chat_id))
+            raw = await self.archive.get(self._key(chat_id))
         except Exception as exc:
             self._log.error("OpenAgent context load failed: %s", exc)
             if strict:
                 raise
             return Conversation()
 
+        return self._decode(raw, strict=strict, limit_turns=limit_turns)
+
+    def _decode(self, raw: Any, *, strict: bool, limit_turns: int = 0) -> Conversation:
         if raw is None:
             return Conversation()
 
@@ -137,6 +153,8 @@ class ContextStore:
                 elif pending_user is not None:
                     out.extend((pending_user, entry))
                     pending_user = None
+        if strict and len(out) != len(raw):
+            raise ValueError('Incomplete OpenAgent conversation')
         if limit_turns > 0:
             out = out[-2 * limit_turns :]
         return Conversation(out, summary)
@@ -144,13 +162,15 @@ class ContextStore:
     async def _save(self, chat_id: int | str, value: Conversation) -> None:
         # One row keeps the summary and its remaining turns consistent.
         payload = {"summary": value.summary, "history": value.history}
-        await self._db.db_set(self._prefix, self._key(chat_id), payload)
+        await self.archive.save(self._key(chat_id), payload)
 
     async def replace(
         self, chat_id: int | str, expected: Conversation, updated: Conversation
     ) -> None:
         """Commit only if the loaded window still matches this request."""
         async with self._locks[self._key(chat_id)]:
+            if str(chat_id) in self._deleted:
+                raise RuntimeError('Chat was deleted during this request.')
             current = await self.snapshot(chat_id, strict=True)
             offset = len(current.history) - len(expected.history)
             if (
@@ -163,16 +183,18 @@ class ContextStore:
                 current.history[:offset] + updated.history, updated.summary
             ))
 
+    async def delete_chat(self, key: str, registry: dict[str, Any]) -> None:
+        async with self._locks[self._key(key)]:
+            await asyncio.to_thread(self.archive.clear_chat, key, registry=registry)
+            self._deleted.add(key)
+
     async def clear(self, chat_id: int | str) -> int:
         async with self._locks[self._key(chat_id)]:
+            if str(chat_id) in self._deleted:
+                return 0
             current = await self.snapshot(chat_id, strict=True)
             removed = len(current.history) + bool(current.summary)
-            await self.archive.clear(chat_id)
-            await self._save(chat_id, Conversation())
-            try:
-                await self._db.db_set(self._prefix, self._usage_key(chat_id), 0)
-            except Exception as exc:
-                self._log.error("OpenAgent usage reset failed: %s", exc)
+            await asyncio.to_thread(self.archive.clear_chat, str(chat_id))
             return removed
 
     async def append(
@@ -183,8 +205,11 @@ class ContextStore:
         tools_record: list[dict[str, str]] | None = None,
         *,
         limit_turns: int = 0,
+        files: list[tuple[Path, str, int]] | None = None,
     ) -> int:
         async with self._locks[self._key(chat_id)]:
+            if str(chat_id) in self._deleted:
+                return 0
             current = await self.snapshot(chat_id, limit_turns=limit_turns, strict=True)
             history = current.history
             answer_entry: dict[str, Any] = {"role": "assistant", "content": answer}
@@ -193,11 +218,10 @@ class ContextStore:
             history.extend(({"role": "user", "content": prompt}, answer_entry))
             if limit_turns > 0:
                 history = history[-2 * limit_turns :]
-            await self._save(chat_id, Conversation(history, current.summary))
-            try:
-                await self.archive.append(chat_id, prompt, answer)
-            except (OSError, sqlite3.Error) as exc:
-                self._log.error("OpenAgent history archive write failed: %s", exc)
+            await asyncio.to_thread(
+                self.archive.append, str(chat_id), prompt, answer,
+                {'history': history, 'summary': current.summary}, files or [],
+            )
             return len(history) // 2
 
 

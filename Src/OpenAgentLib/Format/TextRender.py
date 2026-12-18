@@ -289,6 +289,19 @@ def _thinking(agent: "OpenAgent", ctx: RenderContext) -> str | None:
     ]
     return "\n".join(parts)
 
+def prepare_request_buttons(
+    agent: "OpenAgent", state: dict[str, Any], request_id: str | int, ttl: int
+) -> None:
+    state["cancel_btn"] = agent.Button.rich.inline(
+        agent.strings("btn_cancel"), agent.on_cancel_request,
+        data=request_id, style="danger", ttl=ttl, html_tag=True,
+    )
+    state["supplement_btn"] = agent.Button.rich.input(
+        agent.strings("btn_supplement"), agent.on_supplement,
+        data=request_id, style="primary", ttl=ttl, html_tag=True,
+    )
+
+
 @text_module("cancel_button")
 def _cancel_button(agent: "OpenAgent", ctx: RenderContext) -> str | None:
     state = ctx.state or {}
@@ -714,6 +727,28 @@ def _profile_display_value(field: str, value: Any, reveal: bool) -> str:
     return str(value)
 
 
+@text_module("chat_menu_body")
+def _chat_menu_body(agent: "OpenAgent", ctx: RenderContext) -> str:
+    menu = ctx.extra["menu"]
+    header = render(agent, "notice", RenderContext(
+        extra={"label": "History", "style": "success"}
+    ))
+    rows = [header, "<ul>"]
+    for key, name in agent._chats.items():
+        marker = CUSTOM_EMOJI["ok"] + " " if key == agent._active_chat else ""
+        button = agent.Button.rich.inline(
+            name, agent.on_chat_select, data={"menu": menu, "key": key},
+            style="primary", html_tag=True,
+        )
+        rows.append(f"<li>{marker}{button}</li>")
+    create = agent.Button.rich.input(
+        agent.strings("btn_chat_new"), agent.on_chat_create,
+        data={"menu": menu}, style="success", html_tag=True,
+    )
+    rows.append(f"<li>{create}</li></ul>")
+    return "".join(rows)
+
+
 @text_module("profile_header")
 def _profile_header(agent: "OpenAgent", ctx: RenderContext) -> str:
     return (
@@ -849,5 +884,6 @@ text_format("cancelled", "status_header", "cancelled_body")
 text_format("error_standalone", "standalone_header", "body", "error_detail")
 text_format("usage", "usage_header", "usage_body", "copy_button")
 text_format("models", "models_header", "models_list", "models_nav")
+text_format("chat_menu", "chat_menu_body")
 text_format("profile_menu", "profile_header",
             "profile_fields", "profile_buttons")

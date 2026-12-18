@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import sqlite3
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from Settings import (
     RICH_HTML_RULES,
     TOOL_RULES,
 )
+from .archive import HistoryArchive
 from .Tools import Tool
 
 
@@ -39,7 +41,8 @@ class Conversation:
 class ContextStore:
     """One conversation's history, stored under ``ctx_{chat_id}``."""
 
-    def __init__(self, db: Any, prefix: str, log: Any) -> None:
+    def __init__(self, db: Any, prefix: str, log: Any, *, owner: int) -> None:
+        self.archive = HistoryArchive(owner, prefix)
         self._db = db
         self._prefix = prefix
         self._log = log
@@ -164,6 +167,7 @@ class ContextStore:
         async with self._locks[self._key(chat_id)]:
             current = await self.snapshot(chat_id, strict=True)
             removed = len(current.history) + bool(current.summary)
+            await self.archive.clear(chat_id)
             await self._save(chat_id, Conversation())
             try:
                 await self._db.db_set(self._prefix, self._usage_key(chat_id), 0)
@@ -190,6 +194,10 @@ class ContextStore:
             if limit_turns > 0:
                 history = history[-2 * limit_turns :]
             await self._save(chat_id, Conversation(history, current.summary))
+            try:
+                await self.archive.append(chat_id, prompt, answer)
+            except (OSError, sqlite3.Error) as exc:
+                self._log.error("OpenAgent history archive write failed: %s", exc)
             return len(history) // 2
 
 

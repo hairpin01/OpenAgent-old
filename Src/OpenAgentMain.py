@@ -82,7 +82,11 @@ from .OpenAgentLib.reply_context import resolve_reply_message, sender_label
 
 # Text rendering
 from .OpenAgentLib.Format.RichBoby import document_tag, render_body
-from .OpenAgentLib.Format.TextRender import RenderContext, render as render_text
+from .OpenAgentLib.Format.TextRender import (
+    RenderContext,
+    prepare_request_buttons,
+    render as render_text,
+)
 
 
 class OpenAgent(loader.ModuleBase):
@@ -198,7 +202,9 @@ class OpenAgent(loader.ModuleBase):
         self._finished_requests = {}
         self._models_cache = ()
         self._tools = load_tools(self.log)
-        self._context_store = ContextStore(self.db, self.name.lower(), self.log)
+        self._context_store = ContextStore(
+            self.db, self.name.lower(), self.log, owner=self.kernel.ADMIN_ID
+        )
         self.log.debug("OpenAgent tools loaded: %s", len(self._tools))
 
         # Named provider profiles (api_key, base_url, model, ...) live in the DB
@@ -213,6 +219,8 @@ class OpenAgent(loader.ModuleBase):
 
         # One shared session for all requests, closed in on_unload
         self._quick_settings_lock = asyncio.Lock()
+        self._chat_lock = asyncio.Lock()
+        await self._load_chats()
         trace = aiohttp.TraceConfig()
 
         async def body_sent(session, trace_ctx, params):
@@ -697,7 +705,7 @@ class OpenAgent(loader.ModuleBase):
         )
 
     async def _handle_context_reset(self, event: typ.Message) -> str:
-        chat_id = CHAT_ID
+        chat_id = self._active_chat
         if chat_id is None:
             return self._build_notice_text(
                 self.strings("err_context_no_chat"),
@@ -855,6 +863,7 @@ class OpenAgent(loader.ModuleBase):
         call.reply_rich = call.edit_rich
         call.reply = call.edit
         try:
+            call.agent_history_key = state.get("history_key", self._active_chat)
             if not from_history and state.get("checkpoint") is not None:
                 await self._run_request(call, prompt, mode, retry=state)
             else:
@@ -978,6 +987,52 @@ class OpenAgent(loader.ModuleBase):
             "profile_menu",
             RenderContext(extra={"menu": menu}),
         )
+
+    async def _load_chats(self) -> None:
+        import json
+
+        saved = await self.db.db_get(self.name.lower(), "history_chats")
+        if isinstance(saved, str):
+            saved = json.loads(saved)
+        saved = saved or {}
+        self._chats = {CHAT_ID: CHAT_ID, **saved.get("chats", {})}
+        active = saved.get("active")
+        self._active_chat = active if active in self._chats else CHAT_ID
+
+    async def _select_chat(self, key: str, name: str = "") -> None:
+        async with self._chat_lock:
+            chats = self._chats.copy()
+            if name:
+                existing = next((k for k, v in chats.items() if v.casefold() == name.casefold()), None)
+                if existing is None:
+                    chats[key] = name
+                else:
+                    key = existing
+            if key not in chats:
+                return
+            await self.db.db_set(self.name.lower(), "history_chats", {"chats": chats, "active": key})
+            self._chats, self._active_chat = chats, key
+
+    def _chat_menu(self, menu: dict[str, Any]) -> str:
+        return render_text(self, "chat_menu", RenderContext(extra={"menu": menu}))
+
+    @loader.callback()
+    async def on_chat_select(self, call: typ.InlineMessage, data: dict[str, Any] | None = None) -> None:
+        if not self._is_admin(call) or not data:
+            return
+        await self._select_chat(data["key"])
+        await call.answer()
+        await call.edit_rich(self._chat_menu(data["menu"]))
+
+    async def on_chat_create(self, call: typ.InlineMessage, text: str, data: dict[str, Any] | None = None) -> None:
+        if not self._is_admin(call) or not data:
+            return
+        name = " ".join(text.split())
+        if not name or len(name) > 48 or any(c in name for c in "<>&"):
+            return
+        await self._select_chat("chat_" + uuid.uuid4().hex, name)
+        menu = data["menu"]
+        await self._edit_rich(menu["message"], self._chat_menu(menu))
 
     async def _handle_profile_subcommand(self, event: typ.Event, target: str) -> None:
         """Open the profile menu, optionally switching to ``target`` first."""
@@ -1119,8 +1174,8 @@ class OpenAgent(loader.ModuleBase):
 
     @loader.guest_command(
         "agent",
-        doc_ru="[--deep | --direct] <запрос> | models | reset | profile [имя]",
-        doc_en="[--deep | --direct] <prompt> | models | reset | profile [name]",
+        doc_ru="[--deep | --direct] <запрос> | models | history | reset | profile [имя]",
+        doc_en="[--deep | --direct] <prompt> | models | history | reset | profile [name]",
     )
     async def guest_cmd_agent(self, event: typ.Event) -> None:
         raw = (event.guest_args or "").strip()
@@ -1129,6 +1184,12 @@ class OpenAgent(loader.ModuleBase):
         if flag in ("--deep", "--direct"):
             reasoning_mode = flag[2:]
             raw = remainder.lstrip()
+        if raw.lower() == "history":
+            if self._is_admin(event) or event.message.sender_id == self.kernel.ADMIN_ID:
+                menu = {"message": None}
+                menu["message"] = await event.reply_rich(self._chat_menu(menu))
+                await self._edit_rich(menu["message"], self._chat_menu(menu))
+            return
         msg = await resolve_reply_message(event, self._inline_bot_id)
 
         file_text_parts: list[str] = []
@@ -1236,9 +1297,10 @@ class OpenAgent(loader.ModuleBase):
         ttl = agent_timeout + 60
         profile_name, profile = self._profiles.active_profile()
         profile_snapshot = dict(profile)
-        chat_id = CHAT_ID
+        chat_id = getattr(event, "agent_history_key", self._active_chat)
         context_enabled = chat_id is not None and bool(self.config["context_enabled"])
         state: dict[str, Any] = {
+            "history_key": chat_id,
             "request_id": request_id,
             "message": None,
             "models": [
@@ -1274,24 +1336,7 @@ class OpenAgent(loader.ModuleBase):
         state["tool_event"] = tool_event
         task = None
         try:
-            cancel_button = self.Button.rich.inline(
-                self.strings("btn_cancel"),
-                self.on_cancel_request,
-                data=request_id,
-                style="danger",
-                ttl=ttl,
-                html_tag=True,
-            )
-            # TextRender's cancel_button module joins both into one row
-            state["cancel_btn"] = cancel_button
-            state["supplement_btn"] = self.Button.rich.input(
-                self.strings("btn_supplement"),
-                self.on_supplement,
-                data=request_id,
-                style="primary",
-                ttl=ttl,
-                html_tag=True,
-            )
+            prepare_request_buttons(self, state, request_id, ttl)
 
             message = await event.reply_rich(self._build_progress_text(state))
             state["message"] = message

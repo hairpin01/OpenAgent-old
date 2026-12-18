@@ -13,17 +13,19 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, TYPE_CHECKING
 
-from Settings import CUSTOM_EMOJI, MAX_REPLY_CHARS
+from Settings import CUSTOM_EMOJI, MAX_REPLY_CHARS, PROFILE_TTL
 
 if TYPE_CHECKING:
     from OpenAgentMain import OpenAgent
 
 from .RichBoby import render_body
 from ..Tools.workspace import make_diff
+from ..profiles import PROFILE_FIELDS
 from ...Settings import (
     HISTORY_NAV_TTL,
     MAX_DETAIL_CHARS,
     MODELS_NAV_TTL,
+    QUICK_SETTING_KEYS,
     TOOL_BAR_MAX_PILLS,
     TOOL_BAR_TTL,
     TOOL_DETAIL_CHARS,
@@ -42,7 +44,8 @@ class RenderContext:
     label: str = ""
 
 
-TEXT_MODULES: dict[str, Callable[["OpenAgent", RenderContext], str | None]] = {}
+TEXT_MODULES: dict[str, Callable[[
+    "OpenAgent", RenderContext], str | None]] = {}
 TEXT_FORMATS: dict[str, tuple[str, ...]] = {}
 
 
@@ -90,13 +93,26 @@ def _header(agent: "OpenAgent", ctx: RenderContext) -> str | None:
     if state is None:
         return None
 
-    elapsed = max(time.perf_counter() - state["start"], 0.0)
+    elapsed = state.get("elapsed")
+    if elapsed is None:
+        elapsed = max(time.perf_counter() - state["start"], 0.0)
+    else:
+        elapsed = max(float(elapsed), 0.0)
     model = html.escape(str(state["model"]))
     provider = html.escape(str(state["provider"]))
 
     if ctx.kind == "running":
+        model_button = agent.Button.rich.inline(
+            f"{model}",
+            agent.on_model_picker_toggle,
+            data=str(state.get("request_id") or ""),
+            style="success",
+            ttl=PROFILE_TTL,
+            html_tag=True,
+        )
         badges = [
-            f"<tg-pill style='success'>{model}</tg-pill>",
+            f"{agent.emoji('claude_run_tool')} ",
+            model_button,
             f"<tg-pill style='primary'>{provider}</tg-pill>",
         ]
     else:
@@ -106,22 +122,32 @@ def _header(agent: "OpenAgent", ctx: RenderContext) -> str | None:
             style, label = "danger", agent.strings("status_error")
         else:
             style, label = "danger", agent.strings("status_cancelled")
+        model_button = agent.Button.rich.inline(
+            f"{model}",
+            agent.on_model_picker_toggle,
+            data=str(state.get("request_id") or ""),
+            style="primary",
+            ttl=PROFILE_TTL,
+            html_tag=True,
+        )
         badges = [
             f"<tg-pill style='{style}'>{html.escape(label)}</tg-pill>",
-            f"<tg-pill style='primary'>{model}</tg-pill>",
+            model_button,
         ]
 
     tool = str(state.get("tool") or "")
     tool_calls = int(state.get("tool_calls") or 0)
     if tool:
-        badges.append(f"<tg-pill style='primary'>🔧 {html.escape(tool)}</tg-pill>")
+        badges.append(
+            f"<tg-pill style='primary'>🔧 {html.escape(tool)}</tg-pill>")
     elif tool_calls:
         badges.append(f"<tg-pill style='primary'>🔧 {tool_calls}</tg-pill>")
 
     ctx_count = int(state.get("context_count") or 0)
     ctx_size = int(agent.config.get("context_size") or 0)
     ctx_label = "∞" if ctx_size == 0 else ctx_size
-    badges.append(f"<tg-pill style='primary'>🧠 {ctx_count}/{ctx_label}</tg-pill>")
+    badges.append(
+        f"<tg-pill style='primary'>🧠 {ctx_count}/{ctx_label}</tg-pill>")
 
     # Tokens spent by the whole chat: saved total + the request in progress
     chat_tokens = int(state.get("chat_tokens_base") or 0) + int(
@@ -133,7 +159,31 @@ def _header(agent: "OpenAgent", ctx: RenderContext) -> str | None:
         )
 
     badges.append(f"<tg-pill style='primary'>⏱ {elapsed:.2f}s</tg-pill>")
-    return f"<p>{' '.join(badges)}</p>"
+    header = f"<p>{' '.join(badges)}</p>"
+
+    if state.get("model_picker_open"):
+        picker_models = [str(m) for m in (state.get("models") or [])]
+        if picker_models:
+            current = str(state.get("model") or "")
+            buttons = []
+            for picker_model in picker_models:
+                if picker_model == current:
+                    continue
+                buttons.append(
+                    agent.Button.rich.inline(
+                        picker_model,
+                        agent.on_model_pick,
+                        data={
+                            "request_id": state.get("request_id"),
+                            "model": picker_model,
+                        },
+                        style="success",
+                        ttl=PROFILE_TTL,
+                        html_tag=True,
+                    )
+                )
+            header += "<blockquote>" + "".join(buttons) + "</blockquote>"
+    return header
 
 
 @text_module("standalone_header")
@@ -141,7 +191,7 @@ def _standalone_header(agent: "OpenAgent", ctx: RenderContext) -> str:
     """Simple header without an active request (errors, service screens)."""
     label = ctx.extra.get("label", agent.strings("status_error"))
     style = ctx.extra.get("style", "danger")
-    model = html.escape(str(agent.config["model"]))
+    model = html.escape(str(agent.profile_value("model")))
     return (
         f"<p><tg-pill style='{style}'>{html.escape(label)}</tg-pill> "
         f"<tg-pill style='primary'>{model}</tg-pill></p>"
@@ -150,7 +200,7 @@ def _standalone_header(agent: "OpenAgent", ctx: RenderContext) -> str:
 
 @text_module("usage_header")
 def _usage_header(agent: "OpenAgent", ctx: RenderContext) -> str:
-    model = html.escape(str(agent.config["model"]))
+    model = html.escape(str(agent.profile_value("model")))
     return (
         f"<p><tg-pill style='success'>OpenAgent</tg-pill> "
         f"<tg-pill style='primary'>{model}</tg-pill></p>"
@@ -196,21 +246,62 @@ def _stream(agent: "OpenAgent", ctx: RenderContext) -> str | None:
     return _stream_html(ctx.state) or None
 
 
+@text_module("review_status")
+def _review_status(agent: "OpenAgent", ctx: RenderContext) -> str | None:
+    status = (ctx.state or {}).get("review_status")
+    if not status:
+        return None
+    return f"<blockquote><i>{html.escape(agent.strings(f'review_{status}'))}</i></blockquote>"
+
+
 @text_module("thinking")
 def _thinking(agent: "OpenAgent", ctx: RenderContext) -> str | None:
-    # The streamed text itself shows that the model is working
-    if _stream_html(ctx.state):
+    state = ctx.state or {}
+    phase = state.get("phase", "prepare")
+    if phase in ("checking", "gathering"):
+        label = agent.strings(f"review_{phase}")
+    elif phase in ("tool_start", "tool_done"):
+        label = agent.strings(f"thinking_{phase}", tool=state["phase_tool"])
+    else:
+        label = agent.strings(f"thinking_{phase}")
+    parts = [f"<blockquote>{_stick_animation(agent, ctx)} <i>{
+        html.escape(label)}</i></blockquote>"]
+    for line in state.get("thinking_lines", ()):
+        parts.append(f"<i>{html.escape(str(line))}</i>")
+    return "<blockquote>" + "\n".join(parts) + f"<cite>{agent.strings('thinking')}<cite></blockquote>"
+
+
+@text_module("quick_settings")
+def _quick_settings(agent: "OpenAgent", ctx: RenderContext) -> str | None:
+    state = ctx.state or {}
+    if not state.get("request_id"):
         return None
-    lines = (ctx.state or {}).get("thinking_lines")
-    if lines:
-        body = "\n\n".join(f"<i>{html.escape(str(line))}</i>" for line in lines)
-        return (
-            f"<blockquote><cite>{html.escape(agent.strings('thinking_title'))}</cite>\n"
-            f"{body}</blockquote>"
-        )
+    tags = state.setdefault("quick_setting_tags", {})
+    buttons = []
+    now = time.monotonic()
+    for key in QUICK_SETTING_KEYS:
+        value = agent.config[key]
+        if key == "reasoning_mode":
+            display = value
+            style = {"direct": "success", "auto": "primary",
+                     "deep": "danger"}.get(value, "primary")
+        else:
+            display = "√" if value else "χ"
+            style = "success" if value else "primary"
+        label = f"{agent.strings(f'quick_{key}')} {display}"
+        cached = tags.get(key)
+        if cached is None or cached[0] != (label, style) or now >= cached[1]:
+            tag = agent.Button.rich.inline(
+                label, agent.on_quick_setting,
+                data={"request_id": state["request_id"],
+                      "key": key, "value": value},
+                style=style, ttl=PROFILE_TTL, html_tag=True,
+            )
+            tags[key] = ((label, style), now + PROFILE_TTL, tag)
+        buttons.append(tags[key][2])
     return (
-        f"<blockquote><b>{_stick_animation(agent, ctx)}</b> "
-        f"<i>{html.escape(agent.strings('thinking'))}</i></blockquote>"
+        f"<blockquote><p>{''.join(buttons)}</p>"
+        "<cite>QuickSettings</cite></blockquote>"
     )
 
 
@@ -232,6 +323,8 @@ def _cancel_button(agent: "OpenAgent", ctx: RenderContext) -> str | None:
 def _body(agent: "OpenAgent", ctx: RenderContext) -> str:
     if not ctx.text:
         return f"<blockquote>{html.escape(agent.strings('err_bad_reply'))}</blockquote>"
+    if ctx.extra.get("attached_body") is not None:
+        return ctx.extra["attached_body"]
     return render_body(ctx.text, MAX_REPLY_CHARS)
 
 
@@ -244,8 +337,10 @@ def _error_detail(agent: "OpenAgent", ctx: RenderContext) -> str | None:
     if not detail:
         return None
     return (
-        f"<details><summary>{html.escape(agent.strings('error_detail_title'))}</summary>"
-        f"<blockquote><cite>{html.escape(agent.strings('error_detail_title'))}</cite>\n"
+        f"<details><summary>{html.escape(
+            agent.strings('error_detail_title'))}</summary>"
+        f"<blockquote><cite>{html.escape(
+            agent.strings('error_detail_title'))}</cite>\n"
         f"<code>{html.escape(detail)}</code></blockquote></details>"
     )
 
@@ -268,7 +363,8 @@ def _usage_body(agent: "OpenAgent", ctx: RenderContext) -> str:
 def _copy_button(agent: "OpenAgent", ctx: RenderContext) -> str:
     return (
         "<tg-button-row>"
-        f"<tg-button type='copy_text' text='{html.escape(ctx.copy_text)}' style='primary'>"
+        f"<tg-button type='copy_text' text='{
+            html.escape(ctx.copy_text)}' style='primary'>"
         f"{ctx.label}</tg-button></tg-button-row>"
     )
 
@@ -278,11 +374,12 @@ def _models_header(agent: "OpenAgent", ctx: RenderContext) -> str:
     page = int(ctx.extra.get("page") or 0)
     pages = int(ctx.extra.get("pages") or 1)
     pager = (
-        f" <tg-pill style='primary'>{page + 1}/{pages}</tg-pill>" if pages > 1 else ""
+        f" <tg-pill style='primary'>{page +
+                                     1}/{pages}</tg-pill>" if pages > 1 else ""
     )
     return (
         f"<p>{CUSTOM_EMOJI['bals']} "
-        f"<b>{html.escape(agent.strings('models_title'))}</b>{pager}</p>"
+        f"<b>{html.escape(agent.strings('models_title'))}</b>{pager}</p><hr/>"
     )
 
 
@@ -292,13 +389,13 @@ def _models_list(agent: "OpenAgent", ctx: RenderContext) -> str:
     if not models:
         return f"<blockquote>{html.escape(agent.strings('models_empty'))}</blockquote>"
 
-    current = str(agent.config["model"])
+    current = str(agent.profile_value("model"))
     state = ctx.state or {}
-    rows = []
+    rows = ["<ul>"]
     for model in models:
         selected = model == current
         style = "success" if selected else "link"
-        marker = "  " + CUSTOM_EMOJI["ok"] if selected else "  "
+        marker = CUSTOM_EMOJI["ok"] + " " if selected else " "
         button = agent.Button.rich.inline(
             model,
             agent.on_change_model,
@@ -306,9 +403,11 @@ def _models_list(agent: "OpenAgent", ctx: RenderContext) -> str:
             style=style,
             html_tag=True,
         )
-        rows.append(f"{marker} {button}")
+        rows.append(f"<li>{marker}{button}</li>")
 
-    current = str(agent.config["model"])
+    rows.append("</ul>")
+
+    current = str(agent.profile_value("model"))
     provider = agent._provider_label()
     footer = (
         f"<p><tg-pill style='success'>{html.escape(current)}</tg-pill> "
@@ -349,7 +448,7 @@ def _models_nav(agent: "OpenAgent", ctx: RenderContext) -> str | None:
         buttons.append(tag("next", "btn_next", 1))
     if not buttons:
         return None
-    return f"<tg-button-row>  {' '.join(buttons)}  </tg-button-row>"
+    return "<tg-button-row>" + ' '.join(buttons) + "</tg-button-row>"
 
 
 @text_module("line_break")
@@ -388,11 +487,18 @@ def _token_stats(agent: "OpenAgent", ctx: RenderContext) -> str | None:
         return None
     window = int(agent.config.get("context_window") or 0)
     window_part = f"/{_fmt_tokens(window)}" if window else ""
+    reasoning = (ctx.state or {}).get("reasoning_tokens")
+    reasoning_part = (
+        f" | {html.escape(agent.strings('reasoning_tokens'))} {
+            _fmt_tokens(reasoning)}"
+        if reasoning is not None
+        else ""
+    )
     return (
         "<blockquote>"
         f"↑ {_fmt_tokens(usage.get('prompt_tokens'))}{window_part} | "
         f"↓ {_fmt_tokens(usage.get('completion_tokens'))} | "
-        f"~{_fmt_tokens(usage.get('total_tokens'))}"
+        f"~{_fmt_tokens(usage.get('total_tokens'))}{reasoning_part}"
         "</blockquote>"
     )
 
@@ -409,7 +515,8 @@ def _tool_bar(agent: "OpenAgent", ctx: RenderContext) -> str | None:
         if item.get("status", "run") == "run":
             elapsed = max(time.perf_counter() - item.get("start", 0.0), 0.0)
             pills.append(
-                f"<tg-pill style='primary'>{stick_frame(elapsed)} {elapsed:.1f}s "
+                f"<tg-pill style='primary'>{stick_frame(elapsed)} {
+                    elapsed:.1f}s "
                 f"{html.escape(name)}</tg-pill>"
             )
             continue
@@ -480,10 +587,12 @@ def _tool_details(agent: "OpenAgent", ctx: RenderContext) -> str | None:
             f"<b>{html.escape(agent.strings('tool_out'))}</b> "
             f"<code>{_detail_clip(item.get('result', ''))}</code>",
             f"<b>{html.escape(agent.strings('tool_time'))}</b> "
-            f"<p><tg-pill style='primary'>⏱️ {elapsed:.1f}s</tg-pill></p>",
+            f"<tg-pill style='primary'>{agent.emoji('time')} {
+                elapsed:.1f}s</tg-pill>",
         ]
         blocks.append(
-            f"<blockquote><cite>{html.escape(agent.strings('tool_info_title'))}</cite>\n"
+            f"<blockquote><cite>{html.escape(
+                agent.strings('tool_info_title'))}</cite>\n"
             f"{head}\n<hr/>\n"
             f"<blockquote>\n{'<br>'.join(rows)}\n</blockquote></blockquote>"
         )
@@ -523,7 +632,8 @@ def _history_header(agent: "OpenAgent", ctx: RenderContext) -> str:
     pos = int(ctx.extra.get("pos") or 0)
     total = int(ctx.extra.get("total") or 0)
     return (
-        f"<p><tg-pill style='primary'>🕘 {html.escape(agent.strings('history_title'))}</tg-pill> "
+        f"<p><tg-pill style='primary'>🕘 {html.escape(
+            agent.strings('history_title'))}</tg-pill> "
         f"<tg-pill style='primary'>{pos + 1}/{total}</tg-pill></p>"
     )
 
@@ -540,7 +650,8 @@ def _history_nav(agent: "OpenAgent", ctx: RenderContext) -> str | None:
     history = state.get("history") or []
     total = len(history) // 2
     in_history = "pos" in ctx.extra
-    pos = int(ctx.extra.get("pos", state.get("history_pos", total - 1 if total else 0)))
+    pos = int(ctx.extra.get("pos", state.get(
+        "history_pos", total - 1 if total else 0)))
     if total:
         pos = max(0, min(pos, total - 1))
     prompt = ctx.extra.get("prompt") or state.get("prompt")
@@ -594,11 +705,127 @@ def _diffs(agent: "OpenAgent", ctx: RenderContext) -> str | None:
         diff = make_diff(name, change["old"], change["new"])
         if diff:
             blocks.append(
-                f"<details><summary>Diff: {html.escape(name)} file</summary>"
-                f'<pre><code class="language-diff">{html.escape(diff)}</code></pre>'
+                f"<details><summary>{agent.emoji('file')} Diff: {
+                    html.escape(name)} file</summary>"
+                f'<pre><code class="language-diff">{
+                    html.escape(diff)}</code></pre>'
                 "</details>"
             )
     return "\n".join(blocks) or None
+
+
+def _profile_display_value(field: str, value: Any, reveal: bool) -> str:
+    """Visible value of one profile field; the API key is masked unless revealed."""
+    if field == "api_key":
+        key = str(value or "").strip()
+        if not key:
+            return "—"
+        if reveal:
+            return key
+        return key[:4] + "••••"
+    return str(value)
+
+
+@text_module("profile_header")
+def _profile_header(agent: "OpenAgent", ctx: RenderContext) -> str:
+    return (
+        "<p><tg-pill style='success'>Profile</tg-pill> "
+        "<tg-pill style='primary'>OpenAgent</tg-pill></p>"
+    )
+
+
+@text_module("profile_fields")
+def _profile_fields(agent: "OpenAgent", ctx: RenderContext) -> str | None:
+    """One editable row per profile field; values are input buttons."""
+    menu = ctx.extra.get("menu") or {}
+    name = str(menu.get("profile") or agent.active_profile_name())
+    profile = menu.get("profile_data") or agent.active_profile_data()
+    reveal = bool(menu.get("reveal"))
+
+    rows = [
+        "<blockquote><ul>",
+        f"<li><b>{html.escape(agent.strings('profile_name_label'))}</b>: "
+        f"{html.escape(name)}</li>",
+    ]
+    for field, _default in PROFILE_FIELDS:
+        label = html.escape(agent.strings(f"profile_field_{field}"))
+        display = _profile_display_value(field, profile.get(field), reveal)
+        value_button = agent.Button.rich.input(
+            f"{display} ✏️",
+            agent.on_profile_edit,
+            data={"menu": menu, "field": field},
+            style="success",
+            ttl=PROFILE_TTL,
+            html_tag=True,
+        )
+        cycle_button = ""
+        if agent.profile_choices(field):
+            cycle_button = agent.Button.rich.inline(
+                "🔄",
+                agent.on_profile_cycle,
+                data={"menu": menu, "field": field},
+                style="success",
+                ttl=PROFILE_TTL,
+                html_tag=True,
+            )
+        if field == "api_key":
+            eye = agent.Button.rich.inline(
+                "👁️‍🗨️",
+                agent.on_profile_reveal,
+                data={"menu": menu},
+                style="success",
+                ttl=PROFILE_TTL,
+                html_tag=True,
+            )
+            rows.append(f"<li>{label}: {value_button} {eye}</li>")
+        else:
+            rows.append(f"<li>{label}: {value_button} {cycle_button}</li>")
+        desc = html.escape(agent.strings(f"cfg_{field}"))
+        rows.append(f"<li><i>{desc}</i></li>")
+    rows.append("</ul></blockquote>")
+    return "\n".join(rows)
+
+
+@text_module("profile_buttons")
+def _profile_buttons(agent: "OpenAgent", ctx: RenderContext) -> str:
+    """Row with one button per profile plus the create-profile input button."""
+    menu = ctx.extra.get("menu") or {}
+    active = str(menu.get("profile") or agent.active_profile_name())
+
+    buttons = []
+    for name in agent.profile_names():
+        style = "success" if name == active else "primary"
+        buttons.append(
+            agent.Button.rich.inline(
+                name,
+                agent.on_profile_switch,
+                data={"menu": menu, "profile": name},
+                style=style,
+                ttl=PROFILE_TTL,
+                html_tag=True,
+            )
+        )
+    buttons.append(
+        agent.Button.rich.input(
+            agent.strings("btn_profile_new"),
+            agent.on_profile_create,
+            data={"menu": menu},
+            style="danger",
+            ttl=PROFILE_TTL,
+            html_tag=True,
+        )
+    )
+    buttons.append(
+        agent.Button.rich.input(
+            agent.strings("btn_profile_delete"),
+            agent.on_profile_delete,
+            data={"menu": menu},
+            style="danger",
+            ttl=PROFILE_TTL,
+            html_tag=True,
+        )
+    )
+    return f"<tg-button-row>{''.join(buttons)}</tg-button-row>"
 
 
 text_format("notice", "standalone_header", "body")
@@ -609,6 +836,7 @@ text_format(
     "token_stats",
     "todo",
     "tool_bar",
+    "quick_settings",
     "tool_details",
     "stream",
     "thinking",
@@ -620,14 +848,18 @@ text_format(
     "prompt",
     "body",
     "error_detail",
+    "review_status",
     "todo",
     "token_stats",
     "tool_bar",
+    "quick_settings",
     "tool_details",
     "history_nav",
 )
 text_format("history", "history_header", "prompt", "body", "history_nav")
-text_format("cancelled", "status_header", "cancelled_body")
+text_format("cancelled", "status_header", "cancelled_body", "quick_settings")
 text_format("error_standalone", "standalone_header", "body", "error_detail")
 text_format("usage", "usage_header", "usage_body", "copy_button")
 text_format("models", "models_header", "models_list", "models_nav")
+text_format("profile_menu", "profile_header",
+            "profile_fields", "profile_buttons")

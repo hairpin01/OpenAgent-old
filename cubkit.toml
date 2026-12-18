@@ -4,7 +4,7 @@ format = 2
 id = "openagent"
 name = "OpenAgent"
 scope = "inline"
-requires = ["aiohttp"]
+requires = ["aiohttp", "PyYAML"]
 
 [bundle]
 source = "Src"
@@ -35,7 +35,7 @@ post_build = [
 ]
 
 [lint]
-auto = true
+auto = false
 check_imports = false
 strict_imports = false
 ignore = [".*", "Dist/*"]

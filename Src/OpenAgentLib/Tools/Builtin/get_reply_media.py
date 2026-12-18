@@ -8,19 +8,20 @@ from typing import Any
 
 from ..core import AgentPlugin, Tool, ToolContext
 from ..workspace import resolve_path
+from ...reply_context import resolve_reply_message
 
 
 async def handle(ctx: ToolContext, args: dict[str, Any]) -> str:
     event = ctx.event
-    client = ctx.client if ctx.client is not None else getattr(event, "client", None)
-    if client is None and event is None:
-        raise ValueError("no Telegram client or event in this context")
-
     target_msg_id = args.get("message_id")
-    target_msg = None
 
     if target_msg_id is not None:
-        chat = args.get("chat_id") or ctx.chat_id or getattr(event, "chat_id", None)
+        client = ctx.client if ctx.client is not None else getattr(event, "client", None)
+        if client is None:
+            raise ValueError("no Telegram client in this context")
+        chat = args.get("chat_id") or getattr(event, "chat_id", None)
+        if chat is None and ctx.chat_id != "global":
+            chat = ctx.chat_id
         if chat is None:
             raise ValueError("no chat: pass chat_id or run in a chat context")
         msg = await client.get_messages(chat, ids=int(target_msg_id))
@@ -33,9 +34,7 @@ async def handle(ctx: ToolContext, args: dict[str, Any]) -> str:
     else:
         if event is None:
             raise ValueError("no Telegram event in this context")
-        msg = getattr(event, "message", None) or event
-        if hasattr(msg, "get_reply_message"):
-            target_msg = await msg.get_reply_message()
+        target_msg = await resolve_reply_message(event, ctx.inline_bot_id)
 
     if target_msg is None:
         return "No reply message found."
@@ -57,7 +56,8 @@ async def handle(ctx: ToolContext, args: dict[str, Any]) -> str:
         os.makedirs(temp_dir, exist_ok=True)
         download_dest = temp_dir
 
-    saved_path = await client.download_media(target_msg, file=download_dest)
+    # Guest replies carry file references bound to the inline bot's session.
+    saved_path = await target_msg.download_media(file=download_dest)
     if not saved_path or not os.path.exists(saved_path):
         return "Failed to download media from message."
 

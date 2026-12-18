@@ -12,6 +12,12 @@ async def handle(_ctx: ToolContext, args: dict) -> str:
     if not command:
         raise ValueError("command is empty")
 
+    if _ctx.container.enabled:
+        return_code, text = await _ctx.container.exec(
+            command, cwd=args.get("cwd") or None
+        )
+        return f"exit code: {return_code}\n{text}"
+
     proc = await asyncio.create_subprocess_shell(
         command,
         stdin=asyncio.subprocess.DEVNULL,

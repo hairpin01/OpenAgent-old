@@ -23,8 +23,30 @@ DEFAULT_SYSTEM_PROMPT = (
     "If the request is ambiguous in a way that changes the result, ask one "
     "short question instead of guessing."
 )
+DEFAULT_USE_TOOLS = True
+DEFAULT_CONTAINER_ENABLED = False
+DEFAULT_CONTAINER_API = "droidspaces"
+DEFAULT_CONTAINER_NAME = ""
+DEFAULT_CONTAINER_USER = ""
 DEFAULT_TOOL_RULES_ENABLED = True
 DEFAULT_STREAM = True  # show the answer while it is being generated
+DEFAULT_REASONING_MODE = "auto"
+REASONING_MODES = ("direct", "auto", "deep")
+QUICK_SETTING_KEYS = ("reasoning_mode", "stream", "context_enabled", "use_tools")
+REASONING_PROFILES = ("auto", "off", "openai", "deepseek", "openrouter")
+REASONING_EFFORTS = (
+    "default",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
+DEFAULT_AGENT_TIMEOUT = 900
+REVIEW_TIMEOUT = 45
+DEFAULT_CONTEXT_BUDGET = 16_000
 # Model context window in tokens, shown next to the prompt size in the token
 # stats (0 = limit unknown)
 DEFAULT_CONTEXT_WINDOW = 0
@@ -34,9 +56,9 @@ CHAT_PATH = "/chat/completions"
 MODELS_PATH = "/models"
 
 # Limits
-MAX_REPLY_CHARS = 6200
-MAX_MODELS_LISTED = 50
-MODELS_PAGE_SIZE = 60
+MAX_REPLY_CHARS = 33000 # telegram api limit: 44k (Rich)
+MAX_MODELS_LISTED = 500
+MODELS_PAGE_SIZE = 15
 MAX_DETAIL_CHARS = 200
 MAX_PROVIDER_ERROR_CHARS = (
     1500  # max chars of the raw provider error text shown in the message
@@ -50,6 +72,7 @@ TOOL_BAR_TTL = 3600  # seconds the tool bar buttons stay clickable
 TOOL_BAR_MAX_PILLS = 5  # the tool bar is a feed: newest pills first, older ones drop
 HISTORY_NAV_TTL = 3600  # seconds the history Back/Next buttons stay clickable
 MODELS_NAV_TTL = 3600  # seconds the models Back/Next buttons stay clickable
+PROFILE_TTL = 3600  # seconds the profile menu buttons stay clickable
 TOOL_DETAIL_CHARS = (
     600  # max chars of tool args / output / description shown in details
 )
@@ -59,17 +82,28 @@ TODO_ITEM_CHARS = 200  # max chars of one todo item
 # Seconds between rich-message progress refreshes while a request is running
 PROGRESS_UPDATE_INTERVAL = 2
 # Same, while a streamed answer is arriving (keep >= 1: Telegram edit limits)
-STREAM_UPDATE_INTERVAL = 1.0
+STREAM_UPDATE_INTERVAL = 1.5
 
 # Sub-command that lists provider models with a GET request
 MODELS_ARG = "models"
+PROFILE_ARG = "profile"
 
 # Premium emoji
 CUSTOM_EMOJI = {
     "think": '<tg-emoji emoji-id="5352865883293267245">🎲</tg-emoji>',
     "ok": '<tg-emoji emoji-id="5350552124281368665">✅</tg-emoji>',
     "bals": '<tg-emoji emoji-id="5352830479877843657">🌐</tg-emoji>',
+    "claude_thinking": '<tg-emoji emoji-id="5393444206024895615">✍️</tg-emoji>',
+    "claude_tool_run": '<tg-emoji emoji-id="5393420828517902436">🧠</tg-emoji>',
+    "time": '<tg-emoji emoji-id="5258258882022612173">⏲</tg-emoji>',
+    "download": '<tg-emoji emoji-id="5424879050189467040">🖼</tg-emoji>',
+    "file": '<tg-emoji emoji-id="5427110835455554500">📁</tg-emoji>',
+    "load_1": '<tg-emoji emoji-id="5386459764567873045">🤔</tg-emoji>',
+    "load_2": '<tg-emoji emoji-id="5346022209389372742">🧫</tg-emoji>',
+    "delete": '<tg-emoji emoji-id="5258130763148172425">🗑</tg-emoji>',
+    "again": '<tg-emoji emoji-id="5258420634785947640">🔄</tg-emoji>',
 }
+
 
 # Rich rules
 RICH_HTML_RULES = """
@@ -79,10 +113,18 @@ Use only these tags:
 - Headings: <h1>...</h1> ... <h6>...</h6>
 - Inline: <b>, <i>, <u>, <s>, <code>, <mark>, <sub>, <sup>, <tg-spoiler>
 - Links: <a href="https://...">text</a>
+- Buttons: <tg-button>Label</tg-button> is an inline pill that can appear wherever inline text is allowed.
+  <tg-button-row><tg-button>Label</tg-button></tg-button-row> is a block containing one or more buttons. Place it on its own, outside paragraphs and other inline text contexts.
+  URL: <tg-button type="url" url="https://example.com/">Open</tg-button>. Use a valid URL.
+  Copy text: <tg-button type="copy_text" text="text">Copy</tg-button>. copy_text argument is a required.
+  Each <tg-button> accepts a style attribute. The only allowed values are primary, danger, link, and success. These are Telegram button styles, not CSS. The link style renders as clickable text without a pill outline.
 - Quotes: <blockquote>...<cite>Author</cite></blockquote> (or <blockquote expandable>)
 - Code: <pre><code class="language-python">...</code></pre>
 - Lists: <ul><li>...</li></ul> or <ol><li>...</li></ol>
 - Footer: <footer>...</footer>, divider: <hr/>
+- When the user asks for a file and tools are enabled, attach the requested local file
+  on its own line with <attached-file src="/absolute/path/to/file"></attached-file>.
+  Only attach files the user requested. Escape example tags as text.
 - Tables: <table bordered striped>...</table>
   Inside: <caption>, <thead>, <tbody>, <tr>, <th>, <td>.
   Cells take inline tags only (<b>, <i>, <code>, <a>, <mark> and the like).
@@ -91,7 +133,7 @@ Use only these tags:
 - Emoji: <tg-emoji emoji-id="...">😀</tg-emoji> (if you do not know the emoji-id, do not write it)
 - Time: <tg-time unix="..." format="wDT">...</tg-time>
 - Formulas: <tg-math>x^2</tg-math>
-Do not add <html> or <body>. Output a fragment only.
+Do not add <html>, <body> or ```html. Output a fragment only.
 """
 
 # Tool rules, appended to the system prompt when tool_rules is enabled.
@@ -101,9 +143,9 @@ You have tools. The rules below are strict: they exist to keep the number of
 tool rounds low. Every round trip to the model is slow and costs money.
 
 Cost
-- A simple request (answer a question, change one thing, run one command)
-  takes 0-3 tool calls. After about 8 calls without being close to done,
-  stop and ask the user how to proceed.
+- A simple request typically takes 0-3 tool calls. For longer work, continue
+  while each step advances a requested deliverable or resolves a blocker.
+  Ask for input when a decision really depends on the user.
 - If you can answer without a tool, answer without a tool. Do not verify
   facts you already know.
 
@@ -139,9 +181,8 @@ Plan and scope
   unless the task is about them or an error points at them. Example: changing
   one line in a Rust project does not require reading Cargo.toml or learning
   how cargo builds the project.
-- Do not run builds, tests, linters or installers unless the user asked or
-  the change is risky enough that one targeted check is clearly worth it;
-  then run only the narrowest command.
+- Verify consequential changes with the smallest relevant check. Run a test
+  or build when it is necessary to confirm the requested result.
 - Do not list or crawl directories to "get oriented" when the path is known
   or can be guessed; search for the specific file name or symbol instead.
 
@@ -214,10 +255,13 @@ ALLOWED_TAGS = {
     "sub",
     "sup",
     "tg-spoiler",
+    "tg-button",
+    "tg-button-row",
     "a",
     "tg-emoji",
     "tg-time",
     "tg-math",
+    "tg-document",
     "img",
     "table",
     "caption",
@@ -232,6 +276,8 @@ ALLOWED_TAGS = {
 VOID_TAGS = {"hr", "img"}
 
 BLOCK_TAGS_FORBIDDEN_IN_CELLS = {
+    "tg-document",
+    "tg-button-row",
     "p",
     "h1",
     "h2",
